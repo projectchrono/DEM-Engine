@@ -66,40 +66,22 @@ if (overlapDepth > 0.0) {
         // printf("normal force: %f, %f, %f\n", force.x, force.y, force.z);
     }
 
-    // Rolling resistance part
-    if (Crr_cnt > 0.0) {
-        // Figure out if we should apply rolling resistance force
-        bool should_add_rolling_resistance = true;
-        {
-            const float R_eff = (cnt_rad * cnt_rad) / overlapDepth;
-            const float kn_simple = deme::FOUR_OVER_THREE * E_cnt * sqrtf(R_eff);
-            const float gn_simple = -2.f * sqrtf(deme::FIVE_OVER_THREE * mass_eff * E_cnt) * beta * powf(R_eff, 0.25f);
-
-            const float d_coeff = gn_simple / (2.f * sqrtf(kn_simple * mass_eff));
-
-            if (d_coeff < 1.0) {
-                float t_collision = deme::PI * sqrtf(mass_eff / (kn_simple * (1.f - d_coeff * d_coeff)));
-                if (delta_time <= t_collision) {
-                    should_add_rolling_resistance = false;
-                }
-            }
+    // Relative rolling and spin generate equal-and-opposite direct contact couples.
+    if (Crr_cnt > 0.f) {
+        float3 omegaA = ARotVel, omegaB = BRotVel;
+        applyOriQToVector3(omegaA, AOriQ);
+        applyOriQToVector3(omegaB, BOriQ);
+        // A negative ingredient means the producer could not resolve a requested rolling bound.
+        if (Crr_cnt > 0.f && overlapDepth > 0.f && dot(force, B2A) > 0.f && rollingResistanceLength < 0.f) {
+            DEME_ABORT_KERNEL(
+                "Rolling resistance requires an intrinsic SetContactRadius or an absolute "
+                "SetRollingResistanceLengthLimit; alternatively disable rolling-length bounds.\n");
         }
-        // If should, then compute it (using Schwartz model)
-        if (should_add_rolling_resistance) {
-            // Tangential velocity (only rolling contribution) of B relative to A, at contact point, in global
-            const float3 v_rot = make_float3(0.0, rotVelCPB.y - rotVelCPA.y, 0.0);
-            // This v_rot is only used for identifying resistance direction
-            const float v_rot_mag = length(v_rot);
-            if (v_rot_mag > DEME_TINY_FLOAT) {
-                // You should know that Crr_cnt * normal_force is the underlying formula, and in our model,
-                // it is a `force' that produces torque only, instead of also cancelling out friction.
-                // Its direction is that it `resists' rotation, see picture in
-                // https://en.wikipedia.org/wiki/Rolling_resistance.
-                torque_only_force = (v_rot / v_rot_mag) * (Crr_cnt * length(force));
-                // printf("torque force: %f, %f, %f\n", torque_only_force.x, torque_only_force.y,
-                // torque_only_force.z);
-            }
-        }
+        const float3 resistance =
+            contactResistanceTorque<float>(omegaA - omegaB, B2A, fmaxf(dot(force, B2A), 0.f), cnt_rad, overlapDepth,
+                                           Crr_cnt, 0.f, rollingResistanceLength);
+        A_only_torque += resistance;
+        B_only_torque -= resistance;
     }
 
     // Tangential force part

@@ -5,7 +5,7 @@
 
 // =============================================================================
 // Hopper discharge with analytical sphere particles and low-poly mesh cylinders.
-// Cylinders have an octagonal cross section, flat ends, and 28 triangles each.
+// Cylinders have a regular 32-sided cross section, centered flat-end fans, and 128 triangles each.
 // Spheres and cylinders settle together above a fixed mesh plug. Disabling the
 // plug's contacts and output opens the outlet for discharge into the lower bin.
 // Run with --smoke-test for a small bed and a short, self-checking discharge.
@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -44,11 +45,11 @@ int main(int argc, char* argv[]) {
     // Cylinders collide with spheres, other cylinders, the mesh gate, and analytical bin walls.
     DEMSim.SetMeshUniversalContact(true);
     DEMSim.SetMeshParticlesLowPoly(true);
-    // In this dense bed of finely tessellated cylinders, velocity-based look-ahead margins can greatly increase
-    // the number of candidate triangle pairs. Force zero drift and disable adaptive update frequency to avoid
-    // that margin growth: dT waits for and consumes contacts computed from its current state before every step.
-    // This trades asynchronous overlap for same-state contact detection throughout settling and discharge.
-    DEMSim.SetSynchronizedMode();
+    // Keep a short, fixed contact-detection update interval during settling and discharge. This allows
+    // asynchronous overlap while limiting look-ahead margin growth and the resulting candidate triangle pairs.
+    // Disable adaptation so the interval stays at 3 rather than growing as the solver tunes its workload.
+    DEMSim.SetCDUpdateFreq(3);
+    DEMSim.DisableAdaptiveUpdateFreq();
 
     const size_t total_cylinders = smoke_test ? 24 : 5250;
     const size_t total_spheres = smoke_test ? 16 : 3500;
@@ -68,16 +69,22 @@ int main(int argc, char* argv[]) {
 
     const float E = 1e6;
     const float CoR = 0.3;
-    const float mu = 0.3;
+    const float mu = 0.4;
+    const float Crr = 0.2;
+    const float Cspin = 0.4;
     auto mat_flume = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}});
     auto mat_walls = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}});
-    auto mat_spheres = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}});
-    auto mat_cylinders = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}});
+    auto mat_spheres =
+        DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}, {"Crr", Crr}, {"Cspin", Cspin}});
+    auto mat_cylinders =
+        DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}, {"Crr", Crr}, {"Cspin", Cspin}});
     // Apply the wall/flume contact coefficients to both particle materials.
     for (const auto& wall : {mat_walls, mat_flume}) {
         for (const auto& particle : {mat_spheres, mat_cylinders}) {
             DEMSim.SetMaterialPropertyPair("CoR", wall, particle, CoR);
             DEMSim.SetMaterialPropertyPair("mu", wall, particle, mu);
+            DEMSim.SetMaterialPropertyPair("Crr", wall, particle, Crr);
+            DEMSim.SetMaterialPropertyPair("Cspin", wall, particle, Cspin);
         }
     }
 
@@ -86,7 +93,6 @@ int main(int argc, char* argv[]) {
     DEMSim.SetTimeStepSize(step_size);
     DEMSim.SetGravitationalAcceleration(make_float3(0, 0, -9.81));
     DEMSim.SetMaxVelocity(25.);
-    DEMSim.SetInitBinSize(2 * radius_cylinder);
     DEMSim.SetFamilyFixed(fixed_family);
     DEMSim.SetFamilyFixed(closed_gate_family);
     // Keep the disabled plug stationary, non-contacting, and absent from output for every family in the solver.
@@ -100,12 +106,15 @@ int main(int argc, char* argv[]) {
     const auto funnel_file = GetDEMEDataFile("mesh/funnel_left.obj");
     const float4 funnel_rotation = make_float4(std::sqrt(0.5f), 0, 0, std::sqrt(0.5f));
     auto left = DEMSim.AddWavefrontMeshObject(funnel_file, mat_flume);
+    left->SetContactRadius(0.f);  // Container geometry retains zero contact curvature.
     left->Move(make_float3(-hopper_width / 2, 0, -0.01), funnel_rotation);
     left->SetFamily(fixed_family);
     auto right = DEMSim.AddWavefrontMeshObject(funnel_file, mat_flume);
+    right->SetContactRadius(0.f);  // Container geometry retains zero contact curvature.
     right->Move(make_float3(gate_width + hopper_width / 2, 0, -0.01), funnel_rotation);
     right->SetFamily(fixed_family);
     auto gate = DEMSim.AddWavefrontMeshObject(funnel_file, mat_flume);
+    gate->SetContactRadius(0.f);  // Container geometry retains zero contact curvature.
     gate->Move(make_float3(gate_width / 2, 0, -0.011), funnel_rotation);
     gate->SetFamily(closed_gate_family);
     auto gate_tracker = DEMSim.Track(gate);
@@ -130,30 +139,45 @@ int main(int argc, char* argv[]) {
     auto sphere_type = DEMSim.LoadSphereType(sphere_mass, radius_sphere, mat_spheres);
 
     // Build the complete bed before Initialize so mesh topology and mass tables are available during JIT compilation.
-    // An anisotropic grid leaves gaps between horizontal cylinders. Sorting by height fills the lower layers first.
+    // Bounding-sphere spacing leaves gaps for every cylinder orientation. Sorting fills the lower layers first.
     const float half_width = smoke_test ? 0.02f : 0.10f;
     const float half_depth = smoke_test ? 0.013f : 0.02f;
-    GridSampler cylinder_sampler(make_float3(1.1 * cylinder_length, 2.2 * radius_cylinder, 2.2 * radius_cylinder));
+    const float cylinder_bound = std::sqrt(cylinder_length * cylinder_length / 4 + radius_cylinder * radius_cylinder);
+    const float cylinder_spacing = 2.2f * cylinder_bound;
+    GridSampler cylinder_sampler(cylinder_spacing);
     auto cylinder_positions = cylinder_sampler.SampleBox(
-        make_float3(0, 0, 0.16),
-        make_float3(half_width - 0.55 * cylinder_length, half_depth - 1.1 * radius_cylinder, 0.14));
+        make_float3(0, 0, 0.41),
+        make_float3(half_width - cylinder_spacing / 2, half_depth - cylinder_spacing / 2, 0.39));
     std::stable_sort(cylinder_positions.begin(), cylinder_positions.end(),
                      [](const float3& a, const float3& b) { return a.z < b.z; });
     if (cylinder_positions.size() < total_cylinders) {
         DEME_ERROR("Cylinder loading region is too small for %zu particles.", total_cylinders);
     }
     cylinder_positions.resize(total_cylinders);
+    // Normalizing four independent Gaussian samples gives uniform rotations; a fixed seed keeps runs reproducible.
+    std::mt19937 orientation_rng(42);
+    std::normal_distribution<float> orientation_component(0.f, 1.f);
     std::shared_ptr<DEMTracker> first_cylinder_tracker;
     for (const auto& pos : cylinder_positions) {
         auto cylinder = DEMSim.AddMeshFromTemplate(cylinder_type, pos);
+        float4 orientation;
+        float norm;
+        do {
+            orientation = make_float4(orientation_component(orientation_rng), orientation_component(orientation_rng),
+                                      orientation_component(orientation_rng), orientation_component(orientation_rng));
+            norm = std::sqrt(orientation.x * orientation.x + orientation.y * orientation.y +
+                             orientation.z * orientation.z + orientation.w * orientation.w);
+        } while (norm == 0.f);
+        cylinder->SetInitQuat(
+            make_float4(orientation.x / norm, orientation.y / norm, orientation.z / norm, orientation.w / norm));
         if (!first_cylinder_tracker) {
             first_cylinder_tracker = DEMSim.Track(cylinder);
         }
     }
 
     // Place analytical spheres above the cylinders with a gap; both particle types move from the first step.
-    const float sphere_bottom = cylinder_positions.back().z + radius_cylinder + radius_sphere + 0.01;
-    const float sphere_top = 0.60f;
+    const float sphere_bottom = cylinder_positions.back().z + cylinder_bound + radius_sphere + 0.01;
+    const float sphere_top = 0.95f;
     GridSampler sphere_sampler(2.2 * radius_sphere);
     auto sphere_positions =
         sphere_sampler.SampleBox(make_float3(0, 0, (sphere_bottom + sphere_top) / 2),
@@ -198,7 +222,7 @@ int main(int argc, char* argv[]) {
         DEMSim.ShowMemStats();
     };
     // Advance each phase in integer step counts, with output at regular simulation-time intervals.
-    const unsigned int output_steps = static_cast<unsigned int>(std::llround(0.01 / step_size));
+    const unsigned int output_steps = static_cast<unsigned int>(std::llround(0.05 / step_size));
     auto run_phase = [&](const char* name, unsigned int steps) {
         std::cout << name << std::endl;
         while (steps > 0) {
@@ -224,7 +248,7 @@ int main(int argc, char* argv[]) {
 
     if (smoke_test) {
         // Check the representation, free cylinder motion, finite particle states, and stationary disabled plug.
-        bool valid = DEMSim.GetNumClumps() == total_spheres && cylinder_type->GetNumTriangles() == 28;
+        bool valid = DEMSim.GetNumClumps() == total_spheres && cylinder_type->GetNumTriangles() == 128;
         const auto positions = DEMSim.GetOwnerPosition(0, static_cast<bodyID_t>(DEMSim.GetNumOwners()));
         const auto velocities = DEMSim.GetOwnerVelocity(0, static_cast<bodyID_t>(DEMSim.GetNumOwners()));
         for (size_t i = 0; i < positions.size(); i++) {

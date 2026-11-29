@@ -1408,6 +1408,12 @@ void DEMSolver::setSimParams() {
             }
         }
     }
+    // Geometry-dependent settings are applied only by Initialize/full Update.
+    if (!sys_initialized) {
+        dT->simParams->rollingLengthBoundsEnabled = m_rolling_length_bounds_enabled;
+        dT->simParams->rollingLengthMultiplier = m_rolling_length_multiplier;
+        dT->simParams->rollingLengthMax = m_rolling_length_max;
+    }
     dT->setSimParams(nvXp2, nvYp2, nvZp2, l, m_voxelSize, m_binSize, nbX, nbY, nbZ, m_boxLBF, m_user_box_min,
                      m_user_box_max, G, m_ts_size, m_expand_factor, m_approx_max_vel, m_max_tritri_penetration,
                      m_triTriContactRejectionRatio, m_expand_safety_multi, m_expand_base_vel, m_use_angvel_margin,
@@ -1420,7 +1426,9 @@ void DEMSolver::setSimParams() {
 
 void DEMSolver::allocateGPUArrays() {
     size_t tri_neighbors = 0;
-    for (const auto& mesh_obj : cached_mesh_objs) {
+    // Full Update must preserve existing mesh adjacency even when the pending load cache is empty.
+    // m_meshes contains every initialized mesh (and newly preprocessed meshes during initialization).
+    for (const auto& mesh_obj : m_meshes) {
         if (!mesh_obj) {
             continue;
         }
@@ -1701,6 +1709,8 @@ inline void DEMSolver::equipForceModel(std::unordered_map<std::string, std::stri
     // Analyze this model... what does it require?
     std::string model = m_force_model->m_force_model;
     std::string model_prerequisites = m_force_model->m_model_prerequisites;
+    validateForceModelOutputs(model);
+    validateForceModelOutputs(model_prerequisites);
     const std::set<std::string> contact_wildcard_names = m_force_model->m_contact_wildcards;
     const std::set<std::string> owner_wildcard_names = m_force_model->m_owner_wildcards;
 
@@ -1782,11 +1792,10 @@ inline void DEMSolver::equipForceModel(std::unordered_map<std::string, std::stri
             "Owner wildcard(s) %s are not used/set in your custom force model. "
             "Your force model will probably not produce what you expect.",
             non_match.c_str());
-    if (!all_whole_word_match(model, {"force"}, non_match)) {
+    if (!any_whole_word_match(model, {"force", "A_only_force", "B_only_force", "A_only_torque", "B_only_torque"})) {
         DEME_WARNING(
-            "Your custom force model does not set the %s variable at all. "
-            "You probably will not see any contact in the simulation.",
-            non_match.c_str());
+            "Your custom force model does not reference any force or torque output. "
+            "You probably will not see any contact response in the simulation.");
     }
 
     // For contact wildcards, it needs to be brought from the global memory, and we expect the user's force model to use

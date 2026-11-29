@@ -13,11 +13,12 @@
 #include <vector>
 
 #include "DEM/API.h"
+#include "DEM/Models.h"
 
 using namespace deme;
 
 // Restart a settled bed from the contacts and contact wildcards reported by GetContactDetailedInfo, and check that
-// the contact history (delta_time of the default force model) continues instead of restarting from zero. Covers
+// the contact history (a test-only contact-age wildcard) continues instead of restarting from zero. Covers
 // sphere-sphere pairs, sphere-analytical pairs (box floor and walls) and sphere-mesh pairs (a fixed plate), loaded with
 // SetExistingContactTypes, and the default behaviour where untyped pairs are all treated as sphere-sphere.
 namespace {
@@ -26,7 +27,7 @@ constexpr float kRadius = 0.01f;
 constexpr double kStepSize = 5.e-5;
 constexpr double kSettleTime = 0.4;
 constexpr double kMinContinuedFraction = 0.99;
-const std::vector<std::string> kWildcards = {"delta_time", "delta_tan_x", "delta_tan_y", "delta_tan_z"};
+const std::vector<std::string> kWildcards = {"restart_contact_age", "delta_tan_x", "delta_tan_y", "delta_tan_z"};
 
 // Everything needed to rebuild the bed in a fresh solver.
 struct SavedBed {
@@ -48,6 +49,13 @@ ContactKey makeKey(const std::string& type, bodyID_t a, bodyID_t b) {
 // Identical scene in every solver: same box walls, same mesh, same order, so analytical component and mesh patch IDs
 // saved from one solver are valid in the next. The bed batch is added first, so its sphere IDs are global IDs.
 std::shared_ptr<DEMTracker> buildScene(DEMSolver& solver, DEMClumpBatch& bed) {
+    // Keep the production Hertz law unchanged. This diagnostic history scalar measures continuity only;
+    // it is not rotational history and contributes no force or torque.
+    auto model = solver.DefineContactForceModel(
+        HERTZIAN_FORCE_MODEL() + "\nrestart_contact_age = overlapDepth > 0 ? restart_contact_age + ts : 0.f;\n");
+    model->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cspin"});
+    model->SetMustPairwiseMatProp({"CoR", "mu", "Crr", "Cspin"});
+    model->SetPerContactWildcards({"restart_contact_age", "delta_tan_x", "delta_tan_y", "delta_tan_z"});
     solver.SetVerbosity("ERROR");
     solver.InstructBoxDomainDimension({-0.1f, 0.1f}, {-0.1f, 0.1f}, {0.f, 0.3f});
     solver.SetGravitationalAcceleration(make_float3(0, 0, -9.81f));
@@ -56,7 +64,8 @@ std::shared_ptr<DEMTracker> buildScene(DEMSolver& solver, DEMClumpBatch& bed) {
     solver.SetMaxVelocity(3.f);
     solver.SetExpandSafetyMultiplier(1.1f);
     solver.SetContactOutputContent({"OWNER", "GEO_ID", "FORCE", "CNT_WILDCARD"});
-    auto material = solver.LoadMaterial({{"E", 1.e7}, {"nu", 0.3}, {"CoR", 0.3}, {"mu", 0.5}, {"Crr", 0.0}});
+    auto material =
+        solver.LoadMaterial({{"E", 1.e7}, {"nu", 0.3}, {"CoR", 0.3}, {"mu", 0.5}, {"Crr", 0.0}, {"Cspin", 0.0}});
     solver.InstructBoxDomainBoundingBC("top_open", material);
 
     auto sphere = solver.LoadSphereType(2600.f * 4.f / 3.f * PI * kRadius * kRadius * kRadius, kRadius, material);
@@ -82,13 +91,13 @@ std::shared_ptr<DEMTracker> buildScene(DEMSolver& solver, DEMClumpBatch& bed) {
     return tracker;
 }
 
-// delta_time of every contact currently known to the solver, keyed by (type, A, B).
+// restart_contact_age of every contact currently known to the solver, keyed by (type, A, B).
 std::map<ContactKey, float> contactAges(DEMSolver& solver) {
     auto info = solver.GetContactDetailedInfo(-1.f);
     const auto& types = info->GetContactType();
     const auto& a = info->GetAGeo();
     const auto& b = info->GetBGeo();
-    const auto& age = info->Get<float>("delta_time");
+    const auto& age = info->Get<float>("restart_contact_age");
     std::map<ContactKey, float> ages;
     for (size_t i = 0; i < types.size(); i++)
         ages[makeKey(types[i], a[i], b[i])] = age[i];
@@ -162,14 +171,14 @@ std::pair<double, size_t> continuedFraction(const SavedBed& saved,
                                             const std::map<ContactKey, float>& now,
                                             const std::string& type) {
     size_t informative = 0, continued = 0;
-    const auto& ages = saved.wildcards.at("delta_time");
+    const auto& ages = saved.wildcards.at("restart_contact_age");
     for (size_t i = 0; i < saved.types.size(); i++) {
         const double age = ages[i];
         if (saved.types[i] != type || age < 10. * kStepSize)
             continue;
         informative++;
         auto it = now.find(makeKey(type, saved.pairs[i].first, saved.pairs[i].second));
-        // float32 accumulation of delta_time, plus half a step of slack.
+        // float32 accumulation of restart_contact_age, plus half a step of slack.
         if (it != now.end() && it->second >= age + 0.5 * kStepSize - 1.e-6 * age)
             continued++;
     }

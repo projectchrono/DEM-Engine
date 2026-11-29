@@ -258,11 +258,11 @@ enum class SPATIAL_DIR { X, Y, Z, NONE };
 // The info that should be present in the contact pair output files
 enum CNT_OUTPUT_CONTENT {
     CNT_TYPE = 0,   // Owner numbers and contact type
-    FORCE = 1,      // Force (that owner 1 feels) xyz components in global
+    FORCE = 1,      // Total forces on A and B in global coordinates
     CNT_POINT = 2,  // Contact point in global frame
     COMPONENT = 4,  // The component numbers (such as triangle number for a mesh) that involved in this contact
     NORMAL = 8,     // Contact normal direction in global frame
-    TORQUE = 16,    // This is a standalone force and produces torque only (typical example: rolling resistance force)
+    TORQUE = 16,    // Direct extra torques on A and B in global coordinates (excludes force moments)
     CNT_WILDCARD = 32,
     OWNER = 64,
     GEO_ID = 128,
@@ -359,6 +359,9 @@ struct DEMSimParams {
     // Ratio threshold for rejecting suspicious tri-tri contacts: a contact is rejected when the penetration depth
     // exceeds this fraction of the distance from the contact point to a mesh's geometric center.
     float triTriContactRejectionRatio = 0.8f;
+    bool rollingLengthBoundsEnabled = true;
+    float rollingLengthMultiplier = 1.f;
+    float rollingLengthMax = 0.f;  // zero means no absolute cap
 
     // The max vel at which the solver errors out
     float errOutVel = DEME_HUGE_FLOAT;
@@ -448,9 +451,11 @@ struct DEMDataDT {
     float3* ownerCombinedMasterMOI = nullptr;
 
     // Some dT's own work array pointers
-    float3* contactForces;
+    float3* contactForcesA;
+    float3* contactForcesB;
+    float3* contactTorquesA;
+    float3* contactTorquesB;
     float3* contactNormals;
-    float3* contactTorque_convToForce;
     float3* contactPointGeometryA;
     float3* contactPointGeometryB;
     // float3* contactHistory;
@@ -468,6 +473,7 @@ struct DEMDataDT {
     notStupidBool_t* ownerMeshConvex = nullptr;
     notStupidBool_t* ownerMeshNeverWinner = nullptr;
     notStupidBool_t* ownerMeshWatertight = nullptr;
+    float* ownerContactCurvature;  // zero represents an unspecified/wall radius
     float* ownerMeshShellHalfThickness = nullptr;
     bodyID_t* triPatchID;
     // Map global triangle ID -> compact neighbor index (NULL_BODYID if neighbors are not stored).
