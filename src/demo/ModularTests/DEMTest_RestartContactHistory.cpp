@@ -64,7 +64,8 @@ std::shared_ptr<DEMTracker> buildScene(DEMSolver& solver, DEMClumpBatch& bed) {
     solver.SetMaxVelocity(3.f);
     solver.SetExpandSafetyMultiplier(1.1f);
     solver.SetContactOutputContent({"OWNER", "GEO_ID", "FORCE", "CNT_WILDCARD"});
-    auto material = solver.LoadMaterial({{"E", 1.e7}, {"nu", 0.3}, {"CoR", 0.3}, {"mu", 0.5}, {"Crr", 0.0}, {"Cspin", 0.0}});
+    auto material =
+        solver.LoadMaterial({{"E", 1.e7}, {"nu", 0.3}, {"CoR", 0.3}, {"mu", 0.5}, {"Crr", 0.0}, {"Cspin", 0.0}});
     solver.InstructBoxDomainBoundingBC("top_open", material);
 
     auto sphere = solver.LoadSphereType(2600.f * 4.f / 3.f * PI * kRadius * kRadius * kRadius, kRadius, material);

@@ -45,11 +45,11 @@ int main(int argc, char* argv[]) {
     // Cylinders collide with spheres, other cylinders, the mesh gate, and analytical bin walls.
     DEMSim.SetMeshUniversalContact(true);
     DEMSim.SetMeshParticlesLowPoly(true);
-    // In this dense bed of finely tessellated cylinders, velocity-based look-ahead margins can greatly increase
-    // the number of candidate triangle pairs. Force zero drift and disable adaptive update frequency to avoid
-    // that margin growth: dT waits for and consumes contacts computed from its current state before every step.
-    // This trades asynchronous overlap for same-state contact detection throughout settling and discharge.
-    DEMSim.SetSynchronizedMode();
+    // Keep a short, fixed contact-detection update interval during settling and discharge. This allows
+    // asynchronous overlap while limiting look-ahead margin growth and the resulting candidate triangle pairs.
+    // Disable adaptation so the interval stays at 3 rather than growing as the solver tunes its workload.
+    DEMSim.SetCDUpdateFreq(3);
+    DEMSim.DisableAdaptiveUpdateFreq();
 
     const size_t total_cylinders = smoke_test ? 24 : 5250;
     const size_t total_spheres = smoke_test ? 16 : 3500;
@@ -69,16 +69,22 @@ int main(int argc, char* argv[]) {
 
     const float E = 1e6;
     const float CoR = 0.3;
-    const float mu = 0.3;
+    const float mu = 0.4;
+    const float Crr = 0.2;
+    const float Cspin = 0.4;
     auto mat_flume = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}});
     auto mat_walls = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}});
-    auto mat_spheres = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}});
-    auto mat_cylinders = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}});
+    auto mat_spheres =
+        DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}, {"Crr", Crr}, {"Cspin", Cspin}});
+    auto mat_cylinders =
+        DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}, {"mu", mu}, {"Crr", Crr}, {"Cspin", Cspin}});
     // Apply the wall/flume contact coefficients to both particle materials.
     for (const auto& wall : {mat_walls, mat_flume}) {
         for (const auto& particle : {mat_spheres, mat_cylinders}) {
             DEMSim.SetMaterialPropertyPair("CoR", wall, particle, CoR);
             DEMSim.SetMaterialPropertyPair("mu", wall, particle, mu);
+            DEMSim.SetMaterialPropertyPair("Crr", wall, particle, Crr);
+            DEMSim.SetMaterialPropertyPair("Cspin", wall, particle, Cspin);
         }
     }
 
@@ -87,7 +93,6 @@ int main(int argc, char* argv[]) {
     DEMSim.SetTimeStepSize(step_size);
     DEMSim.SetGravitationalAcceleration(make_float3(0, 0, -9.81));
     DEMSim.SetMaxVelocity(25.);
-    DEMSim.SetInitBinSize(2 * radius_cylinder);
     DEMSim.SetFamilyFixed(fixed_family);
     DEMSim.SetFamilyFixed(closed_gate_family);
     // Keep the disabled plug stationary, non-contacting, and absent from output for every family in the solver.
@@ -217,7 +222,7 @@ int main(int argc, char* argv[]) {
         DEMSim.ShowMemStats();
     };
     // Advance each phase in integer step counts, with output at regular simulation-time intervals.
-    const unsigned int output_steps = static_cast<unsigned int>(std::llround(0.01 / step_size));
+    const unsigned int output_steps = static_cast<unsigned int>(std::llround(0.05 / step_size));
     auto run_phase = [&](const char* name, unsigned int steps) {
         std::cout << name << std::endl;
         while (steps > 0) {
