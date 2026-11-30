@@ -41,11 +41,6 @@ int main() {
 
     // Enable mesh-mesh contacts so boxes can collide with each other
     DEMSim.SetMeshUniversalContact(true);
-    // Fine meshes can produce many candidate triangle pairs when look-ahead margins expand their geometry.
-    // Synchronized mode uses same-state contacts at every step and disables adaptive update frequency,
-    // reducing the need for drift-related margin growth and potentially the number of candidate pairs.
-    // This trades asynchronous overlap for a smaller contact workload; it can help with finer meshes.
-    DEMSim.SetSynchronizedMode();
 
     // Define material properties
     auto mat_box = DEMSim.LoadMaterial({{"E", 1e7}, {"nu", 0.3}, {"CoR", 0.4}, {"mu", 0.4}, {"Crr", 0.1}});

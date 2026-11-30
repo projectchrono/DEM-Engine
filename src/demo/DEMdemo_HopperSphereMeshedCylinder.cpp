@@ -69,9 +69,9 @@ int main(int argc, char* argv[]) {
 
     const float E = 1e6;
     const float CoR = 0.3;
-    const float mu = 0.4;
-    const float Crr = 0.2;
-    const float Cspin = 0.4;
+    const float mu = 0.3;
+    const float Crr = 0.1;
+    const float Cspin = 0.3;
     auto mat_flume = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}});
     auto mat_walls = DEMSim.LoadMaterial({{"E", E}, {"nu", 0.3}, {"CoR", CoR}});
     auto mat_spheres =
