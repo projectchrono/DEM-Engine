@@ -82,6 +82,39 @@ Some angular quantities are stored in the owner's local principal frame.
 Quaternion values use ``(x, y, z, w)`` ordering. Check each API description
 before combining local and global quantities.
 
+Gyroscopic motion
+~~~~~~~~~~~~~~~~~~
+
+DEME includes gyroscopic coupling by default. In the local principal frame,
+the angular velocity :math:`\boldsymbol{\omega}` satisfies Euler's equation
+
+.. math::
+
+   I \dot{\boldsymbol{\omega}} =
+   \boldsymbol{\tau} - \boldsymbol{\omega} \times (I\boldsymbol{\omega}).
+
+For a freely tumbling body, angular velocity can change even as global
+angular momentum and rotational energy remain constant. The coupling
+vanishes for equal principal moments or spin about a single principal
+axis. Use positive principal moments and orient the local axes accordingly.
+Combined bodies use the equivalent diagonal inertia in the master's frame.
+
+The solver evaluates the gyroscopic term at the implicit midpoint of
+the step, holding applied accelerations fixed over that step. Prescribed
+spin components drive the other axes while retaining their prescribed
+values. The gyroscopic term never enters ``ContactAngAccLocal()`` or
+``ContactAngAccGlobal()``. All three integrators include the coupling.
+For free rotation, the default ``extended_taylor`` scheme also uses the
+midpoint spin for the quaternion update, which helps conserve global
+angular momentum. Choose a step that resolves the rotation. If the
+midpoint solve fails, check the inertia and reduce the step size.
+
+To reproduce the previous angular velocity update, call
+``solver.SetUseGyroscopicTerm(false)`` in C++ or
+``solver.SetUseGyroscopicTerm(False)`` in Python before ``Initialize()``.
+This setting applies to the entire solver and is compiled into the
+integration kernel.
+
 Runtime CUDA compilation
 ------------------------
 

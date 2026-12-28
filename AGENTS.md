@@ -81,6 +81,9 @@ DEM-Engine is a performance-sensitive CUDA/C++ DEM solver with a Chrono-like pub
 
 ## Build And Verification
 
+- When bumping `VERSION`, always replace every "Unreleased" marker in the changelog and documentation with the
+  corresponding release version. Preserve historical release headings.
+
 - Use focused builds first, for example `cmake --build build --target DEMTest_CombinedOwners -- -j1`, then broaden only if the touched surface warrants it.
 - When runtime-included header ABI or behavior changes without a release-version bump, increment
   `kJitCacheVersion` in `src/core/utils/JitHelper.cpp`. Its compiler flag invalidates both compiled kernels and

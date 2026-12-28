@@ -1299,6 +1299,10 @@ enabled. A zero count is a no-op.)doc",
         .def("SetIntegrator",
              static_cast<void (deme::DEMSolver::*)(deme::TIME_INTEGRATOR)>(&deme::DEMSolver::SetIntegrator),
              "Set the time integrator. After initialization, call UpdateSimParams() for this change to take effect.")
+        .def("SetUseGyroscopicTerm", &deme::DEMSolver::SetUseGyroscopicTerm,
+             "Include gyroscopic coupling in body-frame angular velocity updates. Call before Initialize(). "
+             "Disable only to reproduce the legacy torque-only update.",
+             py::arg("use") = true)
         .def("GetInitStatus", &deme::DEMSolver::GetInitStatus, "Return whether this simulation system is initialized.")
         .def("GetJitStringSubs", &deme::DEMSolver::GetJitStringSubs,
              "Get the jitification string substitution laundary list. It is needed by some of this simulation system's "

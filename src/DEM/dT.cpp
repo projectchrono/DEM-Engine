@@ -3334,11 +3334,12 @@ void DEMDynamicThread::finalizeTrianglePVWindowStep() {
 
 inline void DEMDynamicThread::integrateOwnerMotions() {
     timers.StartGpuTimer("Integration", streamInfo.stream);
-    size_t blocks_needed_for_clumps =
-        (simParams->nOwnerBodies + DEME_NUM_BODIES_PER_BLOCK - 1) / DEME_NUM_BODIES_PER_BLOCK;
+    // Leave register headroom for the midpoint solve together with user-defined family prescriptions.
+    constexpr unsigned int INTEGRATION_BLOCK = 256;
+    size_t blocks_needed_for_owners = (simParams->nOwnerBodies + INTEGRATION_BLOCK - 1) / INTEGRATION_BLOCK;
     integrator_kernels->kernel("integrateOwners")
         .instantiate()
-        .configure(dim3(blocks_needed_for_clumps), dim3(DEME_NUM_BODIES_PER_BLOCK), 0, streamInfo.stream)
+        .configure(dim3(blocks_needed_for_owners), dim3(INTEGRATION_BLOCK), 0, streamInfo.stream)
         .launch(&simParams, &granData, (double)simParams->dyn.timeElapsed);
     DEME_GPU_DEBUG_SYNC(streamInfo.stream);
 

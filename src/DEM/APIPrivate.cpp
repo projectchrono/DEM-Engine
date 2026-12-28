@@ -2386,6 +2386,7 @@ inline void DEMSolver::equipIntegrationScheme(std::unordered_map<std::string, st
 }
 
 inline void DEMSolver::equipSimParams(std::unordered_map<std::string, std::string>& strMap) {
+    strMap["_useGyroscopicTerm_"] = m_use_gyroscopic_term ? "true" : "false";
     strMap["_nvXp2_"] = std::to_string(nvXp2);
     strMap["_nvYp2_"] = std::to_string(nvYp2);
     strMap["_nvZp2_"] = std::to_string(nvZp2);
