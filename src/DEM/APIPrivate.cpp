@@ -927,19 +927,16 @@ void DEMSolver::preprocessTriangleObjs() {
         }
 
         // Populate patch owner and material arrays (one entry per patch in this mesh)
-        // Note patch_id in a mesh is always 0-based, and contiguous
-        std::vector<materialsOffset_t> patch_materials(mesh_obj->GetNumPatches());
-        for (size_t facet_idx = 0; facet_idx < mesh_obj->GetNumPatches(); facet_idx++) {
-            // patch_id is per-triangle
-            bodyID_t patch_id = mesh_obj->m_patch_ids.at(facet_idx);
-            // Assign this facet's material to its patch (will overwrite for each facet, but they should be consistent
-            // per patch)
-            patch_materials[patch_id] = mesh_obj->materials.at(patch_id)->load_order;
+        // Note patch_id in a mesh is always 0-based, and contiguous; mesh_obj->materials is indexed by patch_id.
+        if (mesh_obj->materials.size() != mesh_obj->GetNumPatches()) {
+            DEME_ERROR(
+                "A meshed object has %zu materials assigned for %u patches.\nPlease set one material per patch or "
+                "one uniform material via SetMaterial.",
+                mesh_obj->materials.size(), mesh_obj->GetNumPatches());
         }
-
         for (size_t patch_idx = 0; patch_idx < mesh_obj->GetNumPatches(); patch_idx++) {
             m_mesh_patch_owner.push_back(thisMeshObj);
-            m_mesh_patch_materials.push_back(patch_materials[patch_idx]);
+            m_mesh_patch_materials.push_back(mesh_obj->materials.at(patch_idx)->load_order);
         }
 
         for (unsigned int i = 0; i < mesh_obj->GetNumTriangles(); i++) {
