@@ -765,7 +765,7 @@ inline void strip_double_underscore_tokens(char* s) {
     } while ((*w++ = *s++));
 }
 
-//#if CUDA_VERSION < 8000
+// #if CUDA_VERSION < 8000
 #ifdef _MSC_VER  // MSVC compiler
 inline std::string demangle_cuda_symbol(const char* mangled_name) {
     // We don't have a way to demangle CUDA symbol names under MSVC.
@@ -812,7 +812,7 @@ inline std::string demangle_native_type(const std::type_info& typeinfo) {
     return demangle_cuda_symbol(typeinfo.name());
 }
 #endif  // not MSVC
-//#endif // CUDA_VERSION < 8000
+// #endif // CUDA_VERSION < 8000
 
 template <typename>
 class JitifyTypeNameWrapper_ {};
@@ -820,11 +820,11 @@ class JitifyTypeNameWrapper_ {};
 template <typename T>
 struct type_reflection {
     inline static std::string name() {
-        //#if CUDA_VERSION < 8000
-        // TODO: Use nvrtcGetTypeName once it has the same behavior as this.
-        // WAR for typeid discarding cv qualifiers on value-types
-        // Wrap type in dummy template class to preserve cv-qualifiers, then strip
-        // off the wrapper from the resulting string.
+        // #if CUDA_VERSION < 8000
+        //  TODO: Use nvrtcGetTypeName once it has the same behavior as this.
+        //  WAR for typeid discarding cv qualifiers on value-types
+        //  Wrap type in dummy template class to preserve cv-qualifiers, then strip
+        //  off the wrapper from the resulting string.
         std::string wrapped_name = demangle_native_type(typeid(JitifyTypeNameWrapper_<T>));
         // Note: The reflected name of this class also has namespace prefixes.
         const std::string wrapper_class_name = "JitifyTypeNameWrapper_<";
@@ -835,16 +835,16 @@ struct type_reflection {
         start += wrapper_class_name.size();
         std::string name = wrapped_name.substr(start, wrapped_name.size() - (start + 1));
         return name;
-        //#else
-        //         std::string ret;
-        //         nvrtcResult status = nvrtcGetTypeName<T>(&ret);
-        //         if( status != NVRTC_SUCCESS ) {
-        //                 throw std::runtime_error(std::string("nvrtcGetTypeName
-        // failed:
+        // #else
+        //          std::string ret;
+        //          nvrtcResult status = nvrtcGetTypeName<T>(&ret);
+        //          if( status != NVRTC_SUCCESS ) {
+        //                  throw std::runtime_error(std::string("nvrtcGetTypeName
+        //  failed:
         //")+ nvrtcGetErrorString(status));
-        //         }
-        //         return ret;
-        //#endif
+        //          }
+        //          return ret;
+        // #endif
     }
 };  // namespace detail
 template <typename T, T VALUE>
@@ -1270,12 +1270,8 @@ class CUDAKernel {
         this->create_global_variable_map();
         return *this;
     }
-    inline ~CUDAKernel() {
-        this->destroy_module();
-    }
-    inline operator CUfunction() const {
-        return _kernel;
-    }
+    inline ~CUDAKernel() { this->destroy_module(); }
+    inline operator CUfunction() const { return _kernel; }
 
     inline CUresult launch(dim3 grid,
                            dim3 block,
@@ -1342,18 +1338,10 @@ class CUDAKernel {
         return cuMemcpyHtoDAsync(ptr, data, size_bytes, stream);
     }
 
-    const std::string& function_name() const {
-        return _func_name;
-    }
-    const std::string& ptx() const {
-        return _ptx;
-    }
-    const std::vector<std::string>& link_files() const {
-        return _link_files;
-    }
-    const std::vector<std::string>& link_paths() const {
-        return _link_paths;
-    }
+    const std::string& function_name() const { return _func_name; }
+    const std::string& ptx() const { return _ptx; }
+    const std::vector<std::string>& link_files() const { return _link_files; }
+    const std::vector<std::string>& link_paths() const { return _link_paths; }
 };
 
 static const char* jitsafe_header_preinclude_h = R"(

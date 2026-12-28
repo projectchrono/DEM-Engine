@@ -106,13 +106,19 @@ inline void HostPtrAlloc(T*& ptr, size_t size) {
 // the external device pointer this array's bound to. Therefore, after this call, syncing the data pointer bundle
 // (granData) to device may be needed, and you remember to cudaSetDevice beforehand so it allocates to correct places.
 #define DEME_DUAL_ARRAY_RESIZE(vec, newsize, val) \
-    { vec.resize(newsize, val); }
+    {                                             \
+        vec.resize(newsize, val);                 \
+    }
 #define DEME_DUAL_ARRAY_RESIZE_NOVAL(vec, newsize) \
-    { vec.resize(newsize); }
+    {                                              \
+        vec.resize(newsize);                       \
+    }
 
 // Simply a reminder that this is a device array resize, to distinguish from some general .resize calls
 #define DEME_DEVICE_ARRAY_RESIZE(vec, newsize) \
-    { vec.resize(newsize); }
+    {                                          \
+        vec.resize(newsize);                   \
+    }
 
 // Use (void) to silence unused warnings.
 // #define assertm(exp, msg) assert(((void)msg, exp))

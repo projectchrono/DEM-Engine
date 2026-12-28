@@ -25,12 +25,16 @@ DEME_KERNEL void inspectOwnerProperty(deme::DEMDataDT* granData,
             // Get my mass info from either jitified arrays or global memory
             // Outputs myMass
             // Use an input named exactly `myOwner' which is the id of this owner
-            { _massAcqStrat_; }
+            {
+                _massAcqStrat_;
+            }
 
             // Get my mass info from either jitified arrays or global memory
             // Outputs myMOI
             // Use an input named exactly `myOwner' which is the id of this owner
-            { _moiAcqStrat_; }
+            {
+                _moiAcqStrat_;
+            }
 
             voxelIDToPosition<double, deme::voxelID_t, deme::subVoxelPos_t>(
                 ownerX, ownerY, ownerZ, granData->voxelID[myOwner], granData->locX[myOwner], granData->locY[myOwner],
@@ -45,10 +49,14 @@ DEME_KERNEL void inspectOwnerProperty(deme::DEMDataDT* granData,
             float X = ownerX + simParams->LBFX;
             float Y = ownerY + simParams->LBFY;
             float Z = ownerZ + simParams->LBFZ;
-            { _inRegionPolicy_; }
+            {
+                _inRegionPolicy_;
+            }
 
             // Now it's a problem of what quantity to query
-            { _quantityQueryProcess_; }
+            {
+                _quantityQueryProcess_;
+            }
         } else {
             not_in_region[myOwner] = 1;
         }

@@ -52,6 +52,8 @@ DEME_KERNEL void applyFamilyChanges(deme::DEMSimParams* simParams, deme::DEMData
         float time = simParams->dyn.timeElapsed;
 
         // Carry out user's instructions
-        { _familyChangeRules_; }
+        {
+            _familyChangeRules_;
+        }
     }
 }

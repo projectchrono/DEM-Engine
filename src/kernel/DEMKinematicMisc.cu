@@ -47,7 +47,9 @@ DEME_KERNEL void computeMarginFromAbsv_implSph(deme::DEMSimParams* simParams,
         // Get my component offset info from either jitified arrays or global memory
         // Outputs myRelPos, myRadius
         // Use an input named exactly `sphereID' which is the id of this sphere component
-        { _componentAcqStrat_; }
+        {
+            _componentAcqStrat_;
+        }
 
         deme::bodyID_t ownerID = granData->ownerClumpBody[sphereID];
         float vel = getApproxAbsVel(simParams, ownerID, absVel_owner, absAngVel_owner, myRelPos);

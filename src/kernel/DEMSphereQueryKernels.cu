@@ -26,7 +26,9 @@ DEME_KERNEL void inspectSphereProperty(deme::DEMDataDT* granData,
         // Get my component offset info from either jitified arrays or global memory
         // Outputs myRelPos, myRadius
         // Use an input named exactly `sphereID' which is the id of this sphere component
-        { _componentAcqStrat_; }
+        {
+            _componentAcqStrat_;
+        }
 
         voxelIDToPosition<double, deme::voxelID_t, deme::subVoxelPos_t>(
             ownerX, ownerY, ownerZ, granData->voxelID[myOwner], granData->locX[myOwner], granData->locY[myOwner],
@@ -45,9 +47,13 @@ DEME_KERNEL void inspectSphereProperty(deme::DEMDataDT* granData,
         float X = ownerX + myRelPos.x + simParams->LBFX;
         float Y = ownerY + myRelPos.y + simParams->LBFY;
         float Z = ownerZ + myRelPos.z + simParams->LBFZ;
-        { _inRegionPolicy_; }
+        {
+            _inRegionPolicy_;
+        }
 
         // Now it's a problem of what quantity to query
-        { _quantityQueryProcess_; }
+        {
+            _quantityQueryProcess_;
+        }
     }
 }

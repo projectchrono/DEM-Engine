@@ -736,12 +736,12 @@ void DEMSolver::reportInitStats() const {
     }
 
     // Debug outputs
-    DEME_DEBUG_EXEC(printf("These owners are tracked: ");
-                    for (const auto& tracked
-                         : m_tracked_objs) { printf("%zu, ", (size_t)tracked->ownerID); } printf("\n"););
-    DEME_DEBUG_EXEC(printf("Meshes' owner--offset pairs: ");
-                    for (const auto& mesh
-                         : m_meshes) { printf("{%zu, %u}, ", (size_t)mesh->owner, mesh->cache_offset); } printf("\n"););
+    DEME_DEBUG_EXEC(printf("These owners are tracked: "); for (const auto& tracked : m_tracked_objs) {
+        printf("%zu, ", (size_t)tracked->ownerID);
+    } printf("\n"););
+    DEME_DEBUG_EXEC(printf("Meshes' owner--offset pairs: "); for (const auto& mesh : m_meshes) {
+        printf("{%zu, %u}, ", (size_t)mesh->owner, mesh->cache_offset);
+    } printf("\n"););
 }
 
 void DEMSolver::preprocessAnalyticalObjs() {

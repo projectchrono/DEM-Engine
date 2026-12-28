@@ -88,7 +88,9 @@ __device__ __forceinline__ void calculatePrimitiveContactForces_impl(deme::DEMSi
         // Get my component offset info from either jitified arrays or global memory
         // Outputs myRelPos, myRadius
         // Use an input named exactly `sphereID' which is the id of this sphere component
-        { _componentAcqStrat_; }
+        {
+            _componentAcqStrat_;
+        }
 
         // Get my mass info from either jitified arrays or global memory
         // Outputs myMass
@@ -169,7 +171,9 @@ __device__ __forceinline__ void calculatePrimitiveContactForces_impl(deme::DEMSi
         // Get my component offset info from either jitified arrays or global memory
         // Outputs myRelPos, myRadius
         // Use an input named exactly `sphereID' which is the id of this sphere component
-        { _componentAcqStrat_; }
+        {
+            _componentAcqStrat_;
+        }
 
         // Get my mass info from either jitified arrays or global memory
         // Outputs myMass
@@ -460,7 +464,9 @@ __device__ __forceinline__ void calculatePrimitiveContactForces_impl(deme::DEMSi
         if (ContactType != deme::NOT_A_CONTACT) {
             // The following part, the force model, is user-specifiable
             // NOTE!! "force" and all wildcards must be properly set by this piece of code
-            { _DEMForceModel_; }
+            {
+                _DEMForceModel_;
+            }
 
             // If force model modifies owner wildcards, write them back here
             _forceModelOwnerWildcardWrite_;
