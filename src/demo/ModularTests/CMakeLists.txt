@@ -41,6 +41,7 @@ SET(MODULAR_TESTS
 		DEMTest_RestartContactHistory
 		DEMTest_RuntimeSimParams
 		DEMTest_MeshPatch
+		DEMTest_MeshPatchMaterials
 		DEMTest_SimpleCollisions
 		DEMTest_SpherePlanePeneArea
 		DEMTest_SphereSphereArea
