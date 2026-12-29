@@ -657,6 +657,7 @@ void DEMDynamicThread::allocateGPUArrays(size_t nOwnerBodies,
     DEME_DUAL_ARRAY_RESIZE(existingContactTypes, NUM_SUPPORTED_CONTACT_TYPES + 1, NOT_A_CONTACT);
     DEME_DUAL_ARRAY_RESIZE(typeStartOffsetsPrimitive, NUM_SUPPORTED_CONTACT_TYPES + 1, 0);
     DEME_DUAL_ARRAY_RESIZE(typeStartOffsetsPatch, NUM_SUPPORTED_CONTACT_TYPES + 1, 0);
+    DEME_DUAL_ARRAY_RESIZE(patchMaxPrimsByMeshType, 3, 0);
 
     // You know what, let's not init dT's buffers, since kT will change it when needed anyway. Besides, changing it here
     // will cause problems in the case of a re-init-ed simulation with more clumps added to system, since we may
@@ -3027,134 +3028,12 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
         contactPairs_t countPatch = start_count_patch.second;
 
         // Vote for the contact direction; voting power depends on the contact area.
-        // Multiple contact quantities (areas, penetrations, contact points) are computed by a single fused kernel,
-        // then reduced independently per contact type.
-        if (countPrimitive > 0) {
+        if (countPrimitive > 0 && countPatch > 0) {
             // geomToPatchMap maps each primitive contact to its patch pair. Contacts are type-sorted, so the
             // segment beginning at startOffsetPrimitive can be used directly as the reduce key stream.
             contactPairs_t* keys = granData->geomToPatchMap + startOffsetPrimitive;
+            const bool needPVWeights = (triPVTrackingEnabled && triPVNumTrackedTriangles > 0);
 
-            // Allocate arrays for reduce-by-key results (uniqueKeys uses contactPairs_t, not patchIDPair_t)
-            contactPairs_t* uniqueKeys = (contactPairs_t*)solverScratchSpace.allocateTempVector(
-                "uniqueKeys", countPrimitive * sizeof(contactPairs_t));
-            solverScratchSpace.allocateDualStruct("numUniqueKeys");
-            size_t* numUniqueKeys = solverScratchSpace.getDualStructDevice("numUniqueKeys");
-
-            // Step 1: Prepare weighted normals for voting (normal * area).
-            float3* weightedNormals =
-                (float3*)solverScratchSpace.allocateTempVector("weightedNormals", countPrimitive * sizeof(float3));
-            prepareWeightedNormalsForVoting(&granData, weightedNormals, startOffsetPrimitive, countPrimitive,
-                                            streamInfo.stream);
-
-            // Step 2: Reduce-by-key for weighted normals (sum)
-            // The keys are geomToPatchMap values (contactPairs_t), which group primitives by patch pair
-            float3* votedWeightedNormals =
-                (float3*)solverScratchSpace.allocateTempVector("votedWeightedNormals", countPatch * sizeof(float3));
-            cubSumReduceByKey<contactPairs_t, float3>(keys, uniqueKeys, weightedNormals, votedWeightedNormals,
-                                                      numUniqueKeys, countPrimitive, streamInfo.stream,
-                                                      solverScratchSpace);
-            solverScratchSpace.finishUsingTempVector("weightedNormals");
-            DEME_DEBUG_EXEC({
-                solverScratchSpace.syncDualStructDeviceToHost("numUniqueKeys");
-                size_t numUniqueKeysHost = *(solverScratchSpace.getDualStructHost("numUniqueKeys"));
-                if (numUniqueKeysHost != countPatch) {
-                    DEME_ERROR(
-                        "Patch-based contact voting produced %zu unique patch pairs, but expected %zu pairs for "
-                        "contact type %d!",
-                        numUniqueKeysHost, countPatch, contact_type);
-                }
-            });
-
-            // Step 3: Normalize the voted normals by total area and scatter back to a temp array.
-            float3* votedNormals =
-                (float3*)solverScratchSpace.allocateTempVector("votedNormals", countPatch * sizeof(float3));
-            normalizeAndScatterVotedNormals(votedWeightedNormals, votedNormals, countPatch, streamInfo.stream);
-            solverScratchSpace.finishUsingTempVector("votedWeightedNormals");
-            // displayDeviceFloat3(votedNormals, countPatch);
-
-            // Step 4: Fused kernel: compute projected areas, projected penetrations, contact-point weights, and
-            // weighted contact points in one pass.
-            double* primitiveProjectedAreas = (double*)solverScratchSpace.allocateTempVector(
-                "primitiveProjectedAreas", countPrimitive * sizeof(double));
-            double* primitiveProjectedPens = (double*)solverScratchSpace.allocateTempVector(
-                "primitiveProjectedPens", countPrimitive * sizeof(double));
-            double* primitiveWeights =
-                (double*)solverScratchSpace.allocateTempVector("primitiveWeights", countPrimitive * sizeof(double));
-            double3* primitiveWeightedCPs = (double3*)solverScratchSpace.allocateTempVector(
-                "primitiveWeightedCPs", countPrimitive * sizeof(double3));
-            computePerPrimitiveWeightedQuantities(
-                &granData, votedNormals, keys, primitiveProjectedAreas, primitiveProjectedPens, primitiveWeights,
-                primitiveWeightedCPs, startOffsetPrimitive, startOffsetPatch, countPrimitive, streamInfo.stream);
-
-            // Step 5a: Sum-reduce-by-key for total projected areas per patch.
-            double* totalProjAreas =
-                (double*)solverScratchSpace.allocateTempVector("totalProjAreas", countPatch * sizeof(double));
-            cubSumReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitiveProjectedAreas, totalProjAreas,
-                                                      numUniqueKeys, countPrimitive, streamInfo.stream,
-                                                      solverScratchSpace);
-            solverScratchSpace.finishUsingTempVector("primitiveProjectedAreas");
-
-            // Step 5b: Max-reduce-by-key for per-patch max projected penetration.
-            // finalPen is the max (deepest) projected penetration among all primitives in the patch.
-            double* maxProjPens =
-                (double*)solverScratchSpace.allocateTempVector("maxProjPens", countPatch * sizeof(double));
-            cubMaxReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitiveProjectedPens, maxProjPens,
-                                                      numUniqueKeys, countPrimitive, streamInfo.stream,
-                                                      solverScratchSpace);
-            solverScratchSpace.finishUsingTempVector("primitiveProjectedPens");
-
-            // Step 5c: Sum-reduce-by-key for total weights per patch (used for contact point averaging).
-            double* totalWeights =
-                (double*)solverScratchSpace.allocateTempVector("totalWeights", countPatch * sizeof(double));
-            cubSumReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitiveWeights, totalWeights, numUniqueKeys,
-                                                      countPrimitive, streamInfo.stream, solverScratchSpace);
-
-            // Step 5d: Sum-reduce-by-key for total weighted contact points per patch.
-            double3* totalWeightedCPs =
-                (double3*)solverScratchSpace.allocateTempVector("totalWeightedCPs", countPatch * sizeof(double3));
-            cubSumReduceByKey<contactPairs_t, double3>(keys, uniqueKeys, primitiveWeightedCPs, totalWeightedCPs,
-                                                       numUniqueKeys, countPrimitive, streamInfo.stream,
-                                                       solverScratchSpace);
-            solverScratchSpace.finishUsingTempVector("primitiveWeightedCPs");
-
-            // Step 6a: Extract primitive penetrations for the zero-area fallback (max-negative reduce).
-            double* primitivePenetrations = (double*)solverScratchSpace.allocateTempVector(
-                "primitivePenetrations", countPrimitive * sizeof(double));
-            extractPrimitivePenetrations(&granData, primitivePenetrations, startOffsetPrimitive, countPrimitive,
-                                         streamInfo.stream);
-
-            // Step 6b: Max-negative-reduce-by-key to get max negative penetration per patch.
-            // This finds the largest negative value (smallest absolute value among negatives).
-            // Positive values are treated as very negative to indicate invalid/non-physical state.
-            double* maxPenetrations =
-                (double*)solverScratchSpace.allocateTempVector("maxPenetrations", countPatch * sizeof(double));
-            cubMaxNegativeReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitivePenetrations, maxPenetrations,
-                                                              numUniqueKeys, countPrimitive, streamInfo.stream,
-                                                              solverScratchSpace);
-            solverScratchSpace.finishUsingTempVector("primitivePenetrations");
-
-            // Step 6c: Find max-penetration primitives for zero-area patches and extract their normals,
-            // penetrations, and contact points.
-            float3* zeroAreaNormals =
-                (float3*)solverScratchSpace.allocateTempVector("zeroAreaNormals", countPatch * sizeof(float3));
-            double* zeroAreaPenetrations =
-                (double*)solverScratchSpace.allocateTempVector("zeroAreaPenetrations", countPatch * sizeof(double));
-            double3* zeroAreaContactPoints =
-                (double3*)solverScratchSpace.allocateTempVector("zeroAreaContactPoints", countPatch * sizeof(double3));
-            findMaxPenetrationPrimitiveForZeroAreaPatches(
-                &granData, maxPenetrations, zeroAreaNormals, zeroAreaPenetrations, zeroAreaContactPoints, keys,
-                startOffsetPrimitive, startOffsetPatch, countPrimitive, streamInfo.stream);
-            solverScratchSpace.finishUsingTempVector("maxPenetrations");
-
-            // Clean up: uniqueKeys and numUniqueKeys are no longer needed after all reductions.
-            // keys is a direct pointer into granData->geomToPatchMap and does not need cleanup.
-            solverScratchSpace.finishUsingTempVector("uniqueKeys");
-            solverScratchSpace.finishUsingDualStruct("numUniqueKeys");
-
-            // Step 7: Finalize patch results.
-            // finalPen = max projected penetration (maxProjPens), not an average.
-            // finalCP  = weight-averaged contact point (weight = projArea * projPen).
-            // Zero-area patches use the max-penetration primitive's fallback values.
             double* finalAreas =
                 (double*)solverScratchSpace.allocateTempVector("finalAreas", countPatch * sizeof(double));
             float3* finalNormals =
@@ -3163,18 +3042,144 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
             // Note: I made it a permanent array in case that in the future, we want to transfer this entire array
             // to kT for better margin derivation.
             DEME_DEVICE_ARRAY_RESIZE(finalPenetrations, countPatch);
-
             double3* finalContactPoints =
                 (double3*)solverScratchSpace.allocateTempVector("finalContactPoints", countPatch * sizeof(double3));
-            finalizePatchResults(totalProjAreas, maxProjPens, totalWeights, votedNormals, totalWeightedCPs,
-                                 zeroAreaNormals, zeroAreaPenetrations, zeroAreaContactPoints, finalAreas, finalNormals,
-                                 finalPenetrations.data(), finalContactPoints, countPatch, streamInfo.stream);
-            solverScratchSpace.finishUsingTempVector("zeroAreaNormals");
-            solverScratchSpace.finishUsingTempVector("zeroAreaPenetrations");
-            solverScratchSpace.finishUsingTempVector("zeroAreaContactPoints");
-            solverScratchSpace.finishUsingTempVector("totalProjAreas");
-            solverScratchSpace.finishUsingTempVector("maxProjPens");
-            solverScratchSpace.finishUsingTempVector("totalWeightedCPs");
+
+            double* primitiveWeights = nullptr;
+            double* totalWeights = nullptr;
+
+            // Temporary Commit-2 A/B toggle for legacy CUB vs Option A benchmarks/verification (removed in final commit).
+            static const bool useLegacyPatchAgg = []() {
+                const char* env = std::getenv("DEME_LEGACY_PATCH_AGG");
+                return env != nullptr && env[0] == '1' && env[1] == '\0';
+            }();
+
+            if (!useLegacyPatchAgg) {
+                if (needPVWeights) {
+                    primitiveWeights = (double*)solverScratchSpace.allocateTempVector(
+                        "primitiveWeights", countPrimitive * sizeof(double));
+                    totalWeights =
+                        (double*)solverScratchSpace.allocateTempVector("totalWeights", countPatch * sizeof(double));
+                }
+                const int meshSlot = (contact_type == SPHERE_TRIANGLE_CONTACT)
+                                         ? 0
+                                         : (contact_type == TRIANGLE_TRIANGLE_CONTACT ? 1 : 2);
+                const contactPairs_t maxPrimsPerPatch = patchMaxPrimsByMeshType[meshSlot];
+                aggregatePatchContactsFused(&granData, patchPrimOffsets.data(), startOffsetPrimitive, startOffsetPatch,
+                                            countPatch, maxPrimsPerPatch, finalAreas, finalNormals,
+                                            finalPenetrations.data(), finalContactPoints, primitiveWeights,
+                                            totalWeights, streamInfo.stream);
+            } else {
+                // Legacy multi-pass CUB ReduceByKey aggregation path (kept temporarily for A/B proof).
+                contactPairs_t* uniqueKeys = (contactPairs_t*)solverScratchSpace.allocateTempVector(
+                    "uniqueKeys", countPrimitive * sizeof(contactPairs_t));
+                solverScratchSpace.allocateDualStruct("numUniqueKeys");
+                size_t* numUniqueKeys = solverScratchSpace.getDualStructDevice("numUniqueKeys");
+
+                float3* weightedNormals =
+                    (float3*)solverScratchSpace.allocateTempVector("weightedNormals", countPrimitive * sizeof(float3));
+                prepareWeightedNormalsForVoting(&granData, weightedNormals, startOffsetPrimitive, countPrimitive,
+                                                streamInfo.stream);
+
+                float3* votedWeightedNormals =
+                    (float3*)solverScratchSpace.allocateTempVector("votedWeightedNormals", countPatch * sizeof(float3));
+                cubSumReduceByKey<contactPairs_t, float3>(keys, uniqueKeys, weightedNormals, votedWeightedNormals,
+                                                          numUniqueKeys, countPrimitive, streamInfo.stream,
+                                                          solverScratchSpace);
+                solverScratchSpace.finishUsingTempVector("weightedNormals");
+                DEME_DEBUG_EXEC({
+                    solverScratchSpace.syncDualStructDeviceToHost("numUniqueKeys");
+                    size_t numUniqueKeysHost = *(solverScratchSpace.getDualStructHost("numUniqueKeys"));
+                    if (numUniqueKeysHost != countPatch) {
+                        DEME_ERROR(
+                            "Patch-based contact voting produced %zu unique patch pairs, but expected %zu pairs for "
+                            "contact type %d!",
+                            numUniqueKeysHost, countPatch, contact_type);
+                    }
+                });
+
+                float3* votedNormals =
+                    (float3*)solverScratchSpace.allocateTempVector("votedNormals", countPatch * sizeof(float3));
+                normalizeAndScatterVotedNormals(votedWeightedNormals, votedNormals, countPatch, streamInfo.stream);
+                solverScratchSpace.finishUsingTempVector("votedWeightedNormals");
+
+                double* primitiveProjectedAreas = (double*)solverScratchSpace.allocateTempVector(
+                    "primitiveProjectedAreas", countPrimitive * sizeof(double));
+                double* primitiveProjectedPens = (double*)solverScratchSpace.allocateTempVector(
+                    "primitiveProjectedPens", countPrimitive * sizeof(double));
+                primitiveWeights =
+                    (double*)solverScratchSpace.allocateTempVector("primitiveWeights", countPrimitive * sizeof(double));
+                double3* primitiveWeightedCPs = (double3*)solverScratchSpace.allocateTempVector(
+                    "primitiveWeightedCPs", countPrimitive * sizeof(double3));
+                computePerPrimitiveWeightedQuantities(
+                    &granData, votedNormals, keys, primitiveProjectedAreas, primitiveProjectedPens, primitiveWeights,
+                    primitiveWeightedCPs, startOffsetPrimitive, startOffsetPatch, countPrimitive, streamInfo.stream);
+
+                double* totalProjAreas =
+                    (double*)solverScratchSpace.allocateTempVector("totalProjAreas", countPatch * sizeof(double));
+                cubSumReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitiveProjectedAreas, totalProjAreas,
+                                                          numUniqueKeys, countPrimitive, streamInfo.stream,
+                                                          solverScratchSpace);
+                solverScratchSpace.finishUsingTempVector("primitiveProjectedAreas");
+
+                double* maxProjPens =
+                    (double*)solverScratchSpace.allocateTempVector("maxProjPens", countPatch * sizeof(double));
+                cubMaxReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitiveProjectedPens, maxProjPens,
+                                                          numUniqueKeys, countPrimitive, streamInfo.stream,
+                                                          solverScratchSpace);
+                solverScratchSpace.finishUsingTempVector("primitiveProjectedPens");
+
+                totalWeights =
+                    (double*)solverScratchSpace.allocateTempVector("totalWeights", countPatch * sizeof(double));
+                cubSumReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitiveWeights, totalWeights,
+                                                          numUniqueKeys, countPrimitive, streamInfo.stream,
+                                                          solverScratchSpace);
+
+                double3* totalWeightedCPs =
+                    (double3*)solverScratchSpace.allocateTempVector("totalWeightedCPs", countPatch * sizeof(double3));
+                cubSumReduceByKey<contactPairs_t, double3>(keys, uniqueKeys, primitiveWeightedCPs, totalWeightedCPs,
+                                                           numUniqueKeys, countPrimitive, streamInfo.stream,
+                                                           solverScratchSpace);
+                solverScratchSpace.finishUsingTempVector("primitiveWeightedCPs");
+
+                double* primitivePenetrations = (double*)solverScratchSpace.allocateTempVector(
+                    "primitivePenetrations", countPrimitive * sizeof(double));
+                extractPrimitivePenetrations(&granData, primitivePenetrations, startOffsetPrimitive, countPrimitive,
+                                             streamInfo.stream);
+
+                double* maxPenetrations =
+                    (double*)solverScratchSpace.allocateTempVector("maxPenetrations", countPatch * sizeof(double));
+                cubMaxNegativeReduceByKey<contactPairs_t, double>(keys, uniqueKeys, primitivePenetrations,
+                                                                  maxPenetrations, numUniqueKeys, countPrimitive,
+                                                                  streamInfo.stream, solverScratchSpace);
+                solverScratchSpace.finishUsingTempVector("primitivePenetrations");
+
+                float3* zeroAreaNormals =
+                    (float3*)solverScratchSpace.allocateTempVector("zeroAreaNormals", countPatch * sizeof(float3));
+                double* zeroAreaPenetrations = (double*)solverScratchSpace.allocateTempVector(
+                    "zeroAreaPenetrations", countPatch * sizeof(double));
+                double3* zeroAreaContactPoints = (double3*)solverScratchSpace.allocateTempVector(
+                    "zeroAreaContactPoints", countPatch * sizeof(double3));
+                findMaxPenetrationPrimitiveForZeroAreaPatches(
+                    &granData, maxPenetrations, zeroAreaNormals, zeroAreaPenetrations, zeroAreaContactPoints, keys,
+                    startOffsetPrimitive, startOffsetPatch, countPrimitive, streamInfo.stream);
+                solverScratchSpace.finishUsingTempVector("maxPenetrations");
+
+                solverScratchSpace.finishUsingTempVector("uniqueKeys");
+                solverScratchSpace.finishUsingDualStruct("numUniqueKeys");
+
+                finalizePatchResults(totalProjAreas, maxProjPens, totalWeights, votedNormals, totalWeightedCPs,
+                                     zeroAreaNormals, zeroAreaPenetrations, zeroAreaContactPoints, finalAreas,
+                                     finalNormals, finalPenetrations.data(), finalContactPoints, countPatch,
+                                     streamInfo.stream);
+                solverScratchSpace.finishUsingTempVector("zeroAreaNormals");
+                solverScratchSpace.finishUsingTempVector("zeroAreaPenetrations");
+                solverScratchSpace.finishUsingTempVector("zeroAreaContactPoints");
+                solverScratchSpace.finishUsingTempVector("totalProjAreas");
+                solverScratchSpace.finishUsingTempVector("maxProjPens");
+                solverScratchSpace.finishUsingTempVector("totalWeightedCPs");
+                solverScratchSpace.finishUsingTempVector("votedNormals");
+            }
 
             // Now we have:
             // - finalAreas: final contact area per patch pair (countPatch elements)
@@ -3211,7 +3216,7 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
             // Optional per-triangle wear/tracking diagnostics. This runs after patch force correction so
             // granData->contactForcesA contains patch-level forces, while primitiveWeights/totalWeights still
             // describe how each primitive contributed to its patch contact.
-            if (triPVTrackingEnabled && triPVNumTrackedTriangles > 0) {
+            if (needPVWeights) {
                 float2* patchNormalForce =
                     (float2*)solverScratchSpace.allocateTempVector("patchNormalForce", countPatch * sizeof(float2));
                 float* patchSlipSpeed =
@@ -3227,9 +3232,12 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
             }
 
             // Final clean up
-            solverScratchSpace.finishUsingTempVector("totalWeights");
-            solverScratchSpace.finishUsingTempVector("primitiveWeights");
-            solverScratchSpace.finishUsingTempVector("votedNormals");
+            if (totalWeights != nullptr) {
+                solverScratchSpace.finishUsingTempVector("totalWeights");
+            }
+            if (primitiveWeights != nullptr) {
+                solverScratchSpace.finishUsingTempVector("primitiveWeights");
+            }
             solverScratchSpace.finishUsingTempVector("finalAreas");
             solverScratchSpace.finishUsingTempVector("finalNormals");
             // Note: finalPenetrations is now a permanent array, not freed here
@@ -3484,7 +3492,28 @@ inline void DEMDynamicThread::unpack_impl() {
                                                   solverScratchSpace);
     cubPrefixScan<contactPairs_t, contactPairs_t>(typeCounts, typeStartOffsetsPatch.device(), m_numExistingTypes,
                                                   streamInfo.stream, solverScratchSpace);
+
+    // Build CSR patch -> primitive range offsets once per kT contact-list update (for scenes with mesh geometries).
+    const contactPairs_t nPrim = static_cast<contactPairs_t>(*solverScratchSpace.numPrimitiveContacts);
+    const contactPairs_t nPatch = static_cast<contactPairs_t>(*solverScratchSpace.numContacts);
+    bool builtPatchOffsets = false;
+    if (simParams->nTriGM > 0 && nPrim > 0 && nPatch > 0) {
+        DEME_DEVICE_ARRAY_RESIZE(patchPrimOffsets, nPatch + 1);
+        buildPatchPrimOffsets(granData->geomToPatchMap, patchPrimOffsets.data(), nPrim, nPatch, streamInfo.stream);
+        computeMaxPrimsPerPatchByType(patchPrimOffsets.data(), granData->contactTypePatch, nPatch,
+                                      patchMaxPrimsByMeshType.device(), streamInfo.stream);
+        patchMaxPrimsByMeshType.toHostAsync(streamInfo.stream);
+        builtPatchOffsets = true;
+    } else {
+        patchMaxPrimsByMeshType.setVal(0, 0);
+        patchMaxPrimsByMeshType.setVal(0, 1);
+        patchMaxPrimsByMeshType.setVal(0, 2);
+    }
+
     typeStartOffsetsPatch.toHost();
+    if (builtPatchOffsets) {
+        DEME_GPU_CALL(cudaStreamSynchronize(streamInfo.stream));
+    }
     typeStartCountPatchMap.SetAll({0, 0});
     for (size_t i = 0; i < m_numExistingTypes; i++) {
         typeStartCountPatchMap[existingContactTypes[i]] = std::make_pair(

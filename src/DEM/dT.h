@@ -103,6 +103,12 @@ class DEMDynamicThread {
     // Permanent array for patch contact penetrations produced by patch-level force correction
     DeviceArray<double> finalPenetrations = DeviceArray<double>(&m_approxDeviceBytesUsed);
 
+    // CSR offsets mapping each patch contact p in [0, nPatch) to its contiguous primitive range
+    // [patchPrimOffsets[p], patchPrimOffsets[p + 1]) in granData->geomToPatchMap. Rebuilt on kT unpack.
+    DeviceArray<contactPairs_t> patchPrimOffsets = DeviceArray<contactPairs_t>(&m_approxDeviceBytesUsed);
+    // Max primitive contacts per patch for each mesh contact type (0=SPHERE_TRI, 1=TRI_TRI, 2=TRI_ANAL).
+    DualArray<contactPairs_t> patchMaxPrimsByMeshType;
+
     // Per-triangle max tri-tri penetration values to be sent to kT
     DeviceArray<float> maxTriTriPenetration = DeviceArray<float>(&m_approxDeviceBytesUsed);
 

@@ -248,6 +248,41 @@ void finalizePatchResults(double* totalProjectedAreas,
                           contactPairs_t count,
                           cudaStream_t& this_stream);
 
+// Build CSR primitive-index offsets patchPrimOffsets[0 .. nPatch] from non-decreasing geomToPatchMap[0 .. nPrim).
+void buildPatchPrimOffsets(const contactPairs_t* geomToPatchMap,
+                           contactPairs_t* patchPrimOffsets,
+                           contactPairs_t nPrim,
+                           contactPairs_t nPatch,
+                           cudaStream_t& this_stream);
+
+// Compute maximum primitives per patch for each mesh contact type into a 3-element device array:
+// slot 0 = SPHERE_TRIANGLE_CONTACT, slot 1 = TRIANGLE_TRIANGLE_CONTACT, slot 2 = TRIANGLE_ANALYTICAL_CONTACT.
+void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
+                                   const contact_t* contactTypePatch,
+                                   contactPairs_t nPatch,
+                                   contactPairs_t* maxPrimsByMeshType,
+                                   cudaStream_t& this_stream);
+
+// Fused per-patch contact aggregation replacing the multi-pass prepare + CUB ReduceByKey + finalize pipeline.
+// Launches 1-thread-per-patch when maxPrimsPerPatch <= blockKernelThreshold and 1-block-per-patch
+// (shared-memory tree reduction) when maxPrimsPerPatch > blockKernelThreshold.
+// When primitiveWeightsOut and patchWeightsOut are non-null (triangle PV tracking), also emits the
+// per-primitive weights (indexed from startOffsetPrimitive) and per-patch total weights.
+void aggregatePatchContactsFused(DEMDataDT* granData,
+                                 const contactPairs_t* patchPrimOffsets,
+                                 contactPairs_t startOffsetPrimitive,
+                                 contactPairs_t startOffsetPatch,
+                                 contactPairs_t countPatch,
+                                 contactPairs_t maxPrimsPerPatch,
+                                 double* finalAreas,
+                                 float3* finalNormals,
+                                 double* finalPenetrations,
+                                 double3* finalContactPoints,
+                                 double* primitiveWeightsOut,
+                                 double* patchWeightsOut,
+                                 cudaStream_t& this_stream,
+                                 contactPairs_t blockKernelThreshold = 64);
+
 // Compute per-patch normal-force magnitude and tangential slip speed used by per-triangle diagnostics.
 void computePatchPVScalars(DEMSimParams* simParams,
                            DEMDataDT* granData,

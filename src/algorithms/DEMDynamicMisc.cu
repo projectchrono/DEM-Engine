@@ -446,6 +446,464 @@ void finalizePatchResults(double* totalProjectedAreas,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Fused CSR patch contact aggregation
+////////////////////////////////////////////////////////////////////////////////
+
+__global__ void buildPatchPrimOffsets_impl(const contactPairs_t* geomToPatchMap,
+                                           contactPairs_t* patchPrimOffsets,
+                                           contactPairs_t nPrim,
+                                           contactPairs_t nPatch) {
+    const contactPairs_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nPrim) {
+        const contactPairs_t p = geomToPatchMap[i];
+        if (i == 0 || geomToPatchMap[i - 1] != p) {
+            patchPrimOffsets[p] = i;
+        }
+        if (i + 1 == nPrim) {
+            patchPrimOffsets[nPatch] = nPrim;
+        }
+    }
+}
+
+void buildPatchPrimOffsets(const contactPairs_t* geomToPatchMap,
+                           contactPairs_t* patchPrimOffsets,
+                           contactPairs_t nPrim,
+                           contactPairs_t nPatch,
+                           cudaStream_t& this_stream) {
+    if (nPrim == 0 || nPatch == 0) {
+        return;
+    }
+    const size_t blocks_needed = (nPrim + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+    buildPatchPrimOffsets_impl<<<blocks_needed, DEME_MAX_THREADS_PER_BLOCK, 0, this_stream>>>(
+        geomToPatchMap, patchPrimOffsets, nPrim, nPatch);
+    DEME_GPU_DEBUG_SYNC(this_stream);
+}
+
+__global__ void computeMaxPrimsPerPatchByType_impl(const contactPairs_t* patchPrimOffsets,
+                                                   const contact_t* contactTypePatch,
+                                                   contactPairs_t nPatch,
+                                                   contactPairs_t* maxPrimsByMeshType) {
+    __shared__ contactPairs_t s_max[3];
+    if (threadIdx.x < 3) {
+        s_max[threadIdx.x] = 0;
+    }
+    __syncthreads();
+
+    const contactPairs_t p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < nPatch) {
+        const contact_t ct = contactTypePatch[p];
+        int slot = -1;
+        if (ct == SPHERE_TRIANGLE_CONTACT) {
+            slot = 0;
+        } else if (ct == TRIANGLE_TRIANGLE_CONTACT) {
+            slot = 1;
+        } else if (ct == TRIANGLE_ANALYTICAL_CONTACT) {
+            slot = 2;
+        }
+        if (slot >= 0) {
+            const contactPairs_t len = patchPrimOffsets[p + 1] - patchPrimOffsets[p];
+            atomicMax(&s_max[slot], len);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 3 && s_max[threadIdx.x] > 0) {
+        atomicMax(&maxPrimsByMeshType[threadIdx.x], s_max[threadIdx.x]);
+    }
+}
+
+void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
+                                   const contact_t* contactTypePatch,
+                                   contactPairs_t nPatch,
+                                   contactPairs_t* maxPrimsByMeshType,
+                                   cudaStream_t& this_stream) {
+    DEME_GPU_CALL_ASYNC(cudaMemsetAsync(maxPrimsByMeshType, 0, 3 * sizeof(contactPairs_t), this_stream), this_stream);
+    if (nPatch == 0) {
+        return;
+    }
+    const size_t blocks_needed = (nPatch + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+    computeMaxPrimsPerPatchByType_impl<<<blocks_needed, DEME_MAX_THREADS_PER_BLOCK, 0, this_stream>>>(
+        patchPrimOffsets, contactTypePatch, nPatch, maxPrimsByMeshType);
+    DEME_GPU_DEBUG_SYNC(this_stream);
+}
+
+// Strict total order matching CubOpMaxNegative:
+//   1. Prefer negative penetrations over non-negative penetrations.
+//   2. Among negative penetrations, prefer the largest (closest to 0).
+//   3. Among non-negative penetrations, prefer the smallest.
+//   4. Break exact ties deterministically by smaller primitive contact index.
+__device__ __forceinline__ bool isBetterMaxNegative(double candPen,
+                                                    contactPairs_t candIdx,
+                                                    bool hasBest,
+                                                    double bestPen,
+                                                    contactPairs_t bestIdx) {
+    if (!hasBest) {
+        return true;
+    }
+    if (candPen < 0.0 && bestPen < 0.0) {
+        return (candPen > bestPen) || (candPen == bestPen && candIdx < bestIdx);
+    }
+    if (candPen < 0.0) {
+        return true;
+    }
+    if (bestPen < 0.0) {
+        return false;
+    }
+    return (candPen < bestPen) || (candPen == bestPen && candIdx < bestIdx);
+}
+
+__global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
+                                                  const contactPairs_t* patchPrimOffsets,
+                                                  contactPairs_t startOffsetPrimitive,
+                                                  contactPairs_t startOffsetPatch,
+                                                  contactPairs_t countPatch,
+                                                  double* finalAreas,
+                                                  float3* finalNormals,
+                                                  double* finalPenetrations,
+                                                  double3* finalContactPoints,
+                                                  double* primitiveWeightsOut,
+                                                  double* patchWeightsOut) {
+    const contactPairs_t localPatchIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (localPatchIdx >= countPatch) {
+        return;
+    }
+
+    const contactPairs_t patchIdx = startOffsetPatch + localPatchIdx;
+    const contactPairs_t beg = patchPrimOffsets[patchIdx];
+    const contactPairs_t end = patchPrimOffsets[patchIdx + 1];
+
+    if (beg >= end) {
+        finalAreas[localPatchIdx] = 0.0;
+        finalNormals[localPatchIdx] = make_float3(0.0f, 0.0f, 0.0f);
+        finalPenetrations[localPatchIdx] = -DEME_HUGE_FLOAT;
+        finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
+        if (patchWeightsOut != nullptr) {
+            patchWeightsOut[localPatchIdx] = 0.0;
+        }
+        return;
+    }
+
+    // Pass 1: area-weighted normal voting + CubOpMaxNegative zero-area fallback candidate.
+    float3 votedSum = make_float3(0.0f, 0.0f, 0.0f);
+    bool hasBest = false;
+    double bestPen = 0.0;
+    contactPairs_t bestIdx = beg;
+
+    for (contactPairs_t id = beg; id < end; ++id) {
+        const float3 normal = granData->contactForcesA[id];
+        const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
+        const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
+
+        const float3 wn = make_float3(normal.x * area, normal.y * area, normal.z * area);
+        votedSum.x += wn.x;
+        votedSum.y += wn.y;
+        votedSum.z += wn.z;
+
+        if (isBetterMaxNegative(pen, id, hasBest, bestPen, bestIdx)) {
+            hasBest = true;
+            bestPen = pen;
+            bestIdx = id;
+        }
+    }
+
+    const float len2 = length2(votedSum);
+    const float3 vn = (len2 > 0.f) ? (votedSum * rsqrtf(len2)) : make_float3(0.0f, 0.0f, 0.0f);
+
+    // Pass 2: project primitive quantities onto the voted normal and accumulate patch totals.
+    double totalArea = 0.0;
+    double maxProjPen = 0.0;
+    double totalWeight = 0.0;
+    double3 weightedCP = make_double3(0.0, 0.0, 0.0);
+
+    if (len2 > 0.f) {
+        for (contactPairs_t id = beg; id < end; ++id) {
+            const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
+            double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
+            if (pen <= 0.0) {
+                pen = 0.0;
+            }
+            const float3 normal = granData->contactForcesA[id];
+            const double3 cp = to_double3(granData->contactForcesB[id]);
+            const float dp = dot(normal, vn);
+
+            double projArea = area * static_cast<double>(dp);
+            double projPen = pen * static_cast<double>(dp);
+            if (projArea <= 0.0) {
+                projArea = 0.0;
+            }
+            if (projPen <= 0.0) {
+                projPen = 0.0;
+            }
+            const double w = projArea * projPen;
+
+            if (primitiveWeightsOut != nullptr) {
+                primitiveWeightsOut[id - startOffsetPrimitive] = w;
+            }
+
+            totalArea += projArea;
+            if (projPen > maxProjPen) {
+                maxProjPen = projPen;
+            }
+            totalWeight += w;
+            weightedCP.x += cp.x * w;
+            weightedCP.y += cp.y * w;
+            weightedCP.z += cp.z * w;
+        }
+    } else if (primitiveWeightsOut != nullptr) {
+        for (contactPairs_t id = beg; id < end; ++id) {
+            primitiveWeightsOut[id - startOffsetPrimitive] = 0.0;
+        }
+    }
+
+    if (patchWeightsOut != nullptr) {
+        patchWeightsOut[localPatchIdx] = totalWeight;
+    }
+
+    if (totalArea > 0.0) {
+        finalAreas[localPatchIdx] = totalArea;
+        finalNormals[localPatchIdx] = vn;
+        finalPenetrations[localPatchIdx] = maxProjPen;
+        if (totalWeight > 0.0) {
+            finalContactPoints[localPatchIdx] = weightedCP * (1.0 / totalWeight);
+        } else {
+            finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
+        }
+    } else {
+        finalAreas[localPatchIdx] = 0.0;
+        finalNormals[localPatchIdx] = granData->contactForcesA[bestIdx];
+        finalPenetrations[localPatchIdx] = (bestPen < 0.0) ? bestPen : -DEME_HUGE_FLOAT;
+        finalContactPoints[localPatchIdx] = to_double3(granData->contactForcesB[bestIdx]);
+    }
+}
+
+template <unsigned int BLOCK_THREADS>
+__global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
+                                                 const contactPairs_t* patchPrimOffsets,
+                                                 contactPairs_t startOffsetPrimitive,
+                                                 contactPairs_t startOffsetPatch,
+                                                 contactPairs_t countPatch,
+                                                 double* finalAreas,
+                                                 float3* finalNormals,
+                                                 double* finalPenetrations,
+                                                 double3* finalContactPoints,
+                                                 double* primitiveWeightsOut,
+                                                 double* patchWeightsOut) {
+    const contactPairs_t localPatchIdx = blockIdx.x;
+    if (localPatchIdx >= countPatch) {
+        return;
+    }
+
+    const unsigned int tid = threadIdx.x;
+    const contactPairs_t patchIdx = startOffsetPatch + localPatchIdx;
+    const contactPairs_t beg = patchPrimOffsets[patchIdx];
+    const contactPairs_t end = patchPrimOffsets[patchIdx + 1];
+
+    if (beg >= end) {
+        if (tid == 0) {
+            finalAreas[localPatchIdx] = 0.0;
+            finalNormals[localPatchIdx] = make_float3(0.0f, 0.0f, 0.0f);
+            finalPenetrations[localPatchIdx] = -DEME_HUGE_FLOAT;
+            finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
+            if (patchWeightsOut != nullptr) {
+                patchWeightsOut[localPatchIdx] = 0.0;
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_votedX[BLOCK_THREADS];
+    __shared__ float s_votedY[BLOCK_THREADS];
+    __shared__ float s_votedZ[BLOCK_THREADS];
+    __shared__ double s_bestPen[BLOCK_THREADS];
+    __shared__ contactPairs_t s_bestIdx[BLOCK_THREADS];
+    __shared__ unsigned char s_hasBest[BLOCK_THREADS];
+
+    __shared__ double s_area[BLOCK_THREADS];
+    __shared__ double s_maxPen[BLOCK_THREADS];
+    __shared__ double s_weight[BLOCK_THREADS];
+    __shared__ double s_cpX[BLOCK_THREADS];
+    __shared__ double s_cpY[BLOCK_THREADS];
+    __shared__ double s_cpZ[BLOCK_THREADS];
+
+    // Pass 1: per-thread stride over [beg, end) for voted normal and max-negative fallback.
+    float3 votedSum = make_float3(0.0f, 0.0f, 0.0f);
+    bool hasBest = false;
+    double bestPen = 0.0;
+    contactPairs_t bestIdx = beg;
+
+    for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
+        const float3 normal = granData->contactForcesA[id];
+        const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
+        const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
+
+        const float3 wn = make_float3(normal.x * area, normal.y * area, normal.z * area);
+        votedSum.x += wn.x;
+        votedSum.y += wn.y;
+        votedSum.z += wn.z;
+
+        if (isBetterMaxNegative(pen, id, hasBest, bestPen, bestIdx)) {
+            hasBest = true;
+            bestPen = pen;
+            bestIdx = id;
+        }
+    }
+
+    s_votedX[tid] = votedSum.x;
+    s_votedY[tid] = votedSum.y;
+    s_votedZ[tid] = votedSum.z;
+    s_bestPen[tid] = bestPen;
+    s_bestIdx[tid] = bestIdx;
+    s_hasBest[tid] = hasBest ? 1 : 0;
+    __syncthreads();
+
+    for (unsigned int stride = BLOCK_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_votedX[tid] += s_votedX[tid + stride];
+            s_votedY[tid] += s_votedY[tid + stride];
+            s_votedZ[tid] += s_votedZ[tid + stride];
+            if (s_hasBest[tid + stride] &&
+                isBetterMaxNegative(s_bestPen[tid + stride], s_bestIdx[tid + stride], s_hasBest[tid] != 0,
+                                    s_bestPen[tid], s_bestIdx[tid])) {
+                s_hasBest[tid] = 1;
+                s_bestPen[tid] = s_bestPen[tid + stride];
+                s_bestIdx[tid] = s_bestIdx[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+
+    const float3 blockVotedSum = make_float3(s_votedX[0], s_votedY[0], s_votedZ[0]);
+    const float len2 = length2(blockVotedSum);
+    const float3 vn = (len2 > 0.f) ? (blockVotedSum * rsqrtf(len2)) : make_float3(0.0f, 0.0f, 0.0f);
+
+    // Pass 2: project primitive quantities onto the voted normal and reduce across the block.
+    double totalArea = 0.0;
+    double maxProjPen = 0.0;
+    double totalWeight = 0.0;
+    double3 weightedCP = make_double3(0.0, 0.0, 0.0);
+
+    if (len2 > 0.f) {
+        for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
+            const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
+            double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
+            if (pen <= 0.0) {
+                pen = 0.0;
+            }
+            const float3 normal = granData->contactForcesA[id];
+            const double3 cp = to_double3(granData->contactForcesB[id]);
+            const float dp = dot(normal, vn);
+
+            double projArea = area * static_cast<double>(dp);
+            double projPen = pen * static_cast<double>(dp);
+            if (projArea <= 0.0) {
+                projArea = 0.0;
+            }
+            if (projPen <= 0.0) {
+                projPen = 0.0;
+            }
+            const double w = projArea * projPen;
+
+            if (primitiveWeightsOut != nullptr) {
+                primitiveWeightsOut[id - startOffsetPrimitive] = w;
+            }
+
+            totalArea += projArea;
+            if (projPen > maxProjPen) {
+                maxProjPen = projPen;
+            }
+            totalWeight += w;
+            weightedCP.x += cp.x * w;
+            weightedCP.y += cp.y * w;
+            weightedCP.z += cp.z * w;
+        }
+    } else if (primitiveWeightsOut != nullptr) {
+        for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
+            primitiveWeightsOut[id - startOffsetPrimitive] = 0.0;
+        }
+    }
+
+    s_area[tid] = totalArea;
+    s_maxPen[tid] = maxProjPen;
+    s_weight[tid] = totalWeight;
+    s_cpX[tid] = weightedCP.x;
+    s_cpY[tid] = weightedCP.y;
+    s_cpZ[tid] = weightedCP.z;
+    __syncthreads();
+
+    for (unsigned int stride = BLOCK_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_area[tid] += s_area[tid + stride];
+            if (s_maxPen[tid + stride] > s_maxPen[tid]) {
+                s_maxPen[tid] = s_maxPen[tid + stride];
+            }
+            s_weight[tid] += s_weight[tid + stride];
+            s_cpX[tid] += s_cpX[tid + stride];
+            s_cpY[tid] += s_cpY[tid + stride];
+            s_cpZ[tid] += s_cpZ[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const double finalArea = s_area[0];
+        const double finalWeight = s_weight[0];
+        if (patchWeightsOut != nullptr) {
+            patchWeightsOut[localPatchIdx] = finalWeight;
+        }
+        if (finalArea > 0.0) {
+            finalAreas[localPatchIdx] = finalArea;
+            finalNormals[localPatchIdx] = vn;
+            finalPenetrations[localPatchIdx] = s_maxPen[0];
+            if (finalWeight > 0.0) {
+                finalContactPoints[localPatchIdx] =
+                    make_double3(s_cpX[0], s_cpY[0], s_cpZ[0]) * (1.0 / finalWeight);
+            } else {
+                finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
+            }
+        } else {
+            const contactPairs_t winnerIdx = s_bestIdx[0];
+            const double winnerPen = s_bestPen[0];
+            finalAreas[localPatchIdx] = 0.0;
+            finalNormals[localPatchIdx] = granData->contactForcesA[winnerIdx];
+            finalPenetrations[localPatchIdx] = (winnerPen < 0.0) ? winnerPen : -DEME_HUGE_FLOAT;
+            finalContactPoints[localPatchIdx] = to_double3(granData->contactForcesB[winnerIdx]);
+        }
+    }
+}
+
+void aggregatePatchContactsFused(DEMDataDT* granData,
+                                 const contactPairs_t* patchPrimOffsets,
+                                 contactPairs_t startOffsetPrimitive,
+                                 contactPairs_t startOffsetPatch,
+                                 contactPairs_t countPatch,
+                                 contactPairs_t maxPrimsPerPatch,
+                                 double* finalAreas,
+                                 float3* finalNormals,
+                                 double* finalPenetrations,
+                                 double3* finalContactPoints,
+                                 double* primitiveWeightsOut,
+                                 double* patchWeightsOut,
+                                 cudaStream_t& this_stream,
+                                 contactPairs_t blockKernelThreshold) {
+    if (countPatch == 0) {
+        return;
+    }
+    if (maxPrimsPerPatch <= blockKernelThreshold) {
+        constexpr unsigned int THREADS = 256;
+        const size_t blocks_needed = (countPatch + THREADS - 1) / THREADS;
+        aggregatePatchContactsThread_impl<<<blocks_needed, THREADS, 0, this_stream>>>(
+            granData, patchPrimOffsets, startOffsetPrimitive, startOffsetPatch, countPatch, finalAreas, finalNormals,
+            finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
+    } else {
+        constexpr unsigned int BLOCK_THREADS = 128;
+        aggregatePatchContactsBlock_impl<BLOCK_THREADS><<<countPatch, BLOCK_THREADS, 0, this_stream>>>(
+            granData, patchPrimOffsets, startOffsetPrimitive, startOffsetPatch, countPatch, finalAreas, finalNormals,
+            finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
+    }
+    DEME_GPU_DEBUG_SYNC(this_stream);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Per-triangle P / V / P*V accumulation from patch contacts
 ////////////////////////////////////////////////////////////////////////////////
 
