@@ -41,7 +41,6 @@ SET(MODULAR_TESTS
 		DEMTest_RuntimeSimParams
 		DEMTest_MeshPatch
 		DEMTest_MeshPatchMaterials
-		DEMTest_PatchAggregationAB
 		DEMTest_PatchAggregationConsistency
 		DEMTest_SimpleCollisions
 		DEMTest_SpherePlanePeneArea

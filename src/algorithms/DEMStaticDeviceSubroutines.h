@@ -51,16 +51,6 @@ void cubMaxReduceByKey(T1* d_keys_in,
                        cudaStream_t& this_stream,
                        DEMSolverScratchData& scratchPad);
 
-template <typename T1, typename T2>
-void cubMaxNegativeReduceByKey(T1* d_keys_in,
-                               T1* d_unique_out,
-                               T2* d_vals_in,
-                               T2* d_aggregates_out,
-                               size_t* d_num_out,
-                               size_t n,
-                               cudaStream_t& this_stream,
-                               DEMSolverScratchData& scratchPad);
-
 template <typename T1>
 void cubMinReduce(T1* d_in, T1* d_out, size_t n, cudaStream_t& this_stream, DEMSolverScratchData& scratchPad);
 template <typename T1, typename T2>
@@ -175,78 +165,6 @@ void getContactForcesConcerningOwners(float3* d_points,
 ////////////////////////////////////////////////////////////////////////////////
 // Patch-based voting wrappers for mesh contact correction
 ////////////////////////////////////////////////////////////////////////////////
-
-// Prepares weighted normals (normal * area) for voting.
-// Keys are sourced directly from granData->geomToPatchMap + startOffsetPrimitive by the caller,
-// avoiding a temporary key buffer and a separate kernel write for keys/areas.
-void prepareWeightedNormalsForVoting(DEMDataDT* granData,
-                                     float3* weightedNormals,
-                                     contactPairs_t startOffset,
-                                     contactPairs_t count,
-                                     cudaStream_t& this_stream);
-
-// Normalizes voted normals by total area and scatters to output
-// If total area is 0, output is (0,0,0) indicating no contact
-void normalizeAndScatterVotedNormals(float3* votedWeightedNormals,
-                                     float3* output,
-                                     contactPairs_t count,
-                                     cudaStream_t& this_stream);
-
-// Computes four per-primitive weighted quantities in a single fused kernel pass:
-//   projectedAreas[i] = area_i * dot(normal_i, votedNormal)   (clamped to >= 0)
-//   projectedPens[i]  = pen_i  * dot(normal_i, votedNormal)   (clamped to >= 0)
-//   weights[i]        = projectedArea_i * projectedPen_i       (= projArea * projPen)
-//   weightedCPs[i]    = contactPoint_i * weights[i]
-// projectedAreas/weights/weightedCPs are sum-reduced per patch; projectedPens are max-reduced per patch.
-void computePerPrimitiveWeightedQuantities(DEMDataDT* granData,
-                                           const float3* votedNormals,
-                                           const contactPairs_t* keys,
-                                           double* projectedAreas,
-                                           double* projectedPens,
-                                           double* weights,
-                                           double3* weightedCPs,
-                                           contactPairs_t startOffsetPrimitive,
-                                           contactPairs_t startOffsetPatch,
-                                           contactPairs_t count,
-                                           cudaStream_t& this_stream);
-
-// Extracts primitive penetrations from contactPointGeometryA for max-reduce operation
-void extractPrimitivePenetrations(DEMDataDT* granData,
-                                  double* penetrations,
-                                  contactPairs_t startOffset,
-                                  contactPairs_t count,
-                                  cudaStream_t& this_stream);
-
-// Finds the primitive with max penetration for zero-area patches and extracts its normal, penetration, and contact
-// point
-void findMaxPenetrationPrimitiveForZeroAreaPatches(DEMDataDT* granData,
-                                                   double* maxPenetrations,
-                                                   float3* zeroAreaNormals,
-                                                   double* zeroAreaPenetrations,
-                                                   double3* zeroAreaContactPoints,
-                                                   contactPairs_t* keys,
-                                                   contactPairs_t startOffsetPrimitive,
-                                                   contactPairs_t startOffsetPatch,
-                                                   contactPairs_t countPrimitive,
-                                                   cudaStream_t& this_stream);
-
-// Finalizes patch results: finalPen = max projected penetration (from cubMaxReduceByKey);
-// finalCP = weight-averaged contact point (weight = projArea * projPen).
-// Zero-area patches fall back to the max-penetration primitive's values.
-void finalizePatchResults(double* totalProjectedAreas,
-                          double* maxProjPens,
-                          double* totalWeights,
-                          float3* votedNormals,
-                          double3* totalWeightedCPs,
-                          float3* zeroAreaNormals,
-                          double* zeroAreaPenetrations,
-                          double3* zeroAreaContactPoints,
-                          double* finalAreas,
-                          float3* finalNormals,
-                          double* finalPenetrations,
-                          double3* finalContactPoints,
-                          contactPairs_t count,
-                          cudaStream_t& this_stream);
 
 // Build CSR primitive-index offsets patchPrimOffsets[0 .. nPatch] from non-decreasing geomToPatchMap[0 .. nPrim).
 void buildPatchPrimOffsets(const contactPairs_t* geomToPatchMap,
