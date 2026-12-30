@@ -33,43 +33,64 @@ inline __device__ deme::bodyID_t getPatchOwnerSafe(const deme::DEMSimParams* sim
     return deme::NULL_BODYID;
 }
 
-// computes a ./ b
+// computes a ./ b with uniform warp + dominant-owner block reduction before global atomicAdd
 DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* granData, size_t n) {
-    deme::contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
-    if (myID < n) {
-        deme::contact_t thisCntType = granData->contactTypePatch[myID];
-        if (thisCntType == deme::NOT_A_CONTACT) {
-            return;
-        }
-        if (!deme::isSupportedContactType(thisCntType)) {
-            return;
-        }
-        const deme::bodyID_t idPatchA = granData->idPatchA[myID];
-        const deme::bodyID_t idPatchB = granData->idPatchB[myID];
-        float3 forceA = granData->contactForcesA[myID];
-        float3 forceB = granData->contactForcesB[myID];
-        float3 torqueA = granData->contactTorquesA[myID];
-        float3 torqueB = granData->contactTorquesB[myID];
-        const deme::geoType_t typeA = deme::decodeTypeA(thisCntType);
-        const deme::geoType_t typeB = deme::decodeTypeB(thisCntType);
-        const deme::bodyID_t ownerA = getPatchOwnerSafe(simParams, granData, idPatchA, typeA);
-        const deme::bodyID_t ownerB = getPatchOwnerSafe(simParams, granData, idPatchB, typeB);
-        if (ownerA == deme::NULL_BODYID || ownerB == deme::NULL_BODYID || ownerA >= simParams->nOwnerBodies ||
-            ownerB >= simParams->nOwnerBodies) {
-            return;
-        }
+    const deme::contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    bool valid = false;
+    deme::contact_t thisCntType = deme::NOT_A_CONTACT;
+    deme::bodyID_t idPatchA = deme::NULL_BODYID;
+    deme::bodyID_t idPatchB = deme::NULL_BODYID;
+    deme::bodyID_t ownerA = deme::NULL_BODYID;
+    deme::bodyID_t ownerB = deme::NULL_BODYID;
+    float3 forceA = make_float3(0.f, 0.f, 0.f);
+    float3 forceB = make_float3(0.f, 0.f, 0.f);
+    float3 torqueA = make_float3(0.f, 0.f, 0.f);
+    float3 torqueB = make_float3(0.f, 0.f, 0.f);
 
-        // Take care of A
-        {
+    if (myID < n) {
+        thisCntType = granData->contactTypePatch[myID];
+        if (thisCntType != deme::NOT_A_CONTACT && deme::isSupportedContactType(thisCntType)) {
+            idPatchA = granData->idPatchA[myID];
+            idPatchB = granData->idPatchB[myID];
+            forceA = granData->contactForcesA[myID];
+            forceB = granData->contactForcesB[myID];
+            torqueA = granData->contactTorquesA[myID];
+            torqueB = granData->contactTorquesB[myID];
+            const deme::geoType_t typeA = deme::decodeTypeA(thisCntType);
+            const deme::geoType_t typeB = deme::decodeTypeB(thisCntType);
+            ownerA = getPatchOwnerSafe(simParams, granData, idPatchA, typeA);
+            ownerB = getPatchOwnerSafe(simParams, granData, idPatchB, typeB);
+            if (ownerA != deme::NULL_BODYID && ownerB != deme::NULL_BODYID && ownerA < simParams->nOwnerBodies &&
+                ownerB < simParams->nOwnerBodies) {
+                valid = true;
+            }
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    // Shared staging table for warp-dominant hot owners (>16 matching lanes per 32-lane warp;
+    // by the pigeonhole principle at most one owner per warp can exceed half the warp).
+    // Supports up to 1024 threads/block (32 warps) and collapses up to 256+ contacts onto a single atomicAdd.
+    constexpr unsigned int MAX_WARPS = 32u;
+    __shared__ deme::bodyID_t s_hotOwner[MAX_WARPS];
+    __shared__ float3 s_hotLin[MAX_WARPS];
+    __shared__ float3 s_hotAng[MAX_WARPS];
+    __shared__ unsigned int s_anyHot;
+    const unsigned int warpId = threadIdx.x >> 5u;
+    const unsigned int numWarps = (blockDim.x + 31u) >> 5u;
+#endif
+
+    // Take care of A
+    {
+        float3 linAcc = make_float3(0.f, 0.f, 0.f);
+        float3 angAcc = make_float3(0.f, 0.f, 0.f);
+        if (valid) {
             float myMass;
             const deme::bodyID_t idPatch = idPatchA;
             const deme::bodyID_t myOwner = ownerA;
             // Get my mass info from either jitified arrays or global memory
-            // Outputs myMass
-            // Use an input named exactly `myOwner' which is the id of this owner
-            {
-                _massAcqStrat_;
-            }
+            // Outputs myMass; uses input named exactly `myOwner'
+            { _massAcqStrat_; }
 
             if (!isfinite3(forceA) || !isfinite3(torqueA)) {
                 DEME_ABORT_KERNEL("forceToAcc found invalid force/torque for A: contact %llu, owner %llu, type %u.\n",
@@ -77,14 +98,13 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
                                   static_cast<unsigned int>(thisCntType));
             }
 
-            atomicAdd(granData->aX + myOwner, forceA.x / myMass);
-            atomicAdd(granData->aY + myOwner, forceA.y / myMass);
-            atomicAdd(granData->aZ + myOwner, forceA.z / myMass);
-
+            const bool hasForce = (forceA.x != 0.f || forceA.y != 0.f || forceA.z != 0.f);
+            const bool hasTorque = (torqueA.x != 0.f || torqueA.y != 0.f || torqueA.z != 0.f);
+            if (hasForce) {
+                linAcc = forceA / myMass;
+            }
             // Check force and direct torque separately: their components have different units and may cancel.
-            float3 myF = forceA;
-            if (myF.x != 0.f || myF.y != 0.f || myF.z != 0.f || torqueA.x != 0.f || torqueA.y != 0.f ||
-                torqueA.z != 0.f) {
+            if (hasForce || hasTorque) {
                 float3 myMOI;
                 {
                     _moiAcqStrat_;
@@ -102,27 +122,84 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
                 const deme::oriQ_t myOriQy = granData->oriQy[myOwner];
                 const deme::oriQ_t myOriQz = granData->oriQz[myOwner];
                 // F is in global frame, but it needs to be in local to coordinate with moi and cntPnt
+                float3 myF = forceA;
                 applyOriQToVector3(myF, make_float4(-myOriQx, -myOriQy, -myOriQz, myOriQw));
                 applyOriQToVector3(torqueA, make_float4(-myOriQx, -myOriQy, -myOriQz, myOriQw));
-                const float3 angAcc = (cross(myCntPnt, myF) + torqueA) / myMOI;
-                atomicAdd(granData->alphaX + myOwner, angAcc.x);
-                atomicAdd(granData->alphaY + myOwner, angAcc.y);
-                atomicAdd(granData->alphaZ + myOwner, angAcc.z);
+                angAcc = (cross(myCntPnt, myF) + torqueA) / myMOI;
             }
         }
 
-        // Take care of B
-        {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        if (threadIdx.x < numWarps) {
+            s_hotOwner[threadIdx.x] = deme::NULL_BODYID;
+        }
+        if (threadIdx.x == 0u) {
+            s_anyHot = 0u;
+        }
+        __syncthreads();
+
+        const bool hasContrib =
+            valid && (linAcc.x != 0.f || linAcc.y != 0.f || linAcc.z != 0.f || angAcc.x != 0.f || angAcc.y != 0.f ||
+                      angAcc.z != 0.f);
+        if (hasContrib) {
+            unsigned int peerCount = 1u;
+            if (reduceOwnerAccInWarp(ownerA, linAcc, angAcc, peerCount)) {
+                if (peerCount > 16u && warpId < MAX_WARPS) {
+                    s_hotOwner[warpId] = ownerA;
+                    s_hotLin[warpId] = linAcc;
+                    s_hotAng[warpId] = angAcc;
+                    s_anyHot = 1u;
+                } else {
+                    atomicAddOwnerAccDirect(granData->aX, granData->aY, granData->aZ, granData->alphaX,
+                                            granData->alphaY, granData->alphaZ, ownerA, linAcc, angAcc);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_anyHot != 0u && threadIdx.x == 0u) {
+            for (unsigned int i = 0u; i < numWarps; ++i) {
+                const deme::bodyID_t o = s_hotOwner[i];
+                if (o == deme::NULL_BODYID) {
+                    continue;
+                }
+                float3 sumLin = s_hotLin[i];
+                float3 sumAng = s_hotAng[i];
+                for (unsigned int j = i + 1u; j < numWarps; ++j) {
+                    if (s_hotOwner[j] == o) {
+                        sumLin.x += s_hotLin[j].x;
+                        sumLin.y += s_hotLin[j].y;
+                        sumLin.z += s_hotLin[j].z;
+                        sumAng.x += s_hotAng[j].x;
+                        sumAng.y += s_hotAng[j].y;
+                        sumAng.z += s_hotAng[j].z;
+                        s_hotOwner[j] = deme::NULL_BODYID;
+                    }
+                }
+                atomicAddOwnerAccDirect(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
+                                        granData->alphaZ, o, sumLin, sumAng);
+            }
+        }
+        __syncthreads();
+#else
+        if (valid) {
+            atomicAddOwnerAccDirect(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
+                                    granData->alphaZ, ownerA, linAcc, angAcc);
+        }
+#endif
+    }
+
+    // Take care of B
+    {
+        float3 linAcc = make_float3(0.f, 0.f, 0.f);
+        float3 angAcc = make_float3(0.f, 0.f, 0.f);
+        if (valid) {
             float myMass;
             const deme::bodyID_t idPatch = idPatchB;
             deme::bodyID_t myOwner = ownerB;
-
             // Get my mass info from either jitified arrays or global memory
-            // Outputs myMass
-            // Use an input named exactly `myOwner' which is the id of this owner
-            {
-                _massAcqStrat_;
-            }
+            // Outputs myMass; uses input named exactly `myOwner'
+            { _massAcqStrat_; }
 
             if (!isfinite3(forceB) || !isfinite3(torqueB)) {
                 DEME_ABORT_KERNEL("forceToAcc found invalid force/torque for B: contact %llu, owner %llu, type %u.\n",
@@ -130,14 +207,13 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
                                   static_cast<unsigned int>(thisCntType));
             }
 
-            atomicAdd(granData->aX + myOwner, forceB.x / myMass);
-            atomicAdd(granData->aY + myOwner, forceB.y / myMass);
-            atomicAdd(granData->aZ + myOwner, forceB.z / myMass);
-
+            const bool hasForce = (forceB.x != 0.f || forceB.y != 0.f || forceB.z != 0.f);
+            const bool hasTorque = (torqueB.x != 0.f || torqueB.y != 0.f || torqueB.z != 0.f);
+            if (hasForce) {
+                linAcc = forceB / myMass;
+            }
             // Check force and direct torque separately: their components have different units and may cancel.
-            float3 myF = forceB;
-            if (myF.x != 0.f || myF.y != 0.f || myF.z != 0.f || torqueB.x != 0.f || torqueB.y != 0.f ||
-                torqueB.z != 0.f) {
+            if (hasForce || hasTorque) {
                 float3 myMOI;
                 {
                     _moiAcqStrat_;
@@ -155,14 +231,70 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
                 const deme::oriQ_t myOriQy = granData->oriQy[myOwner];
                 const deme::oriQ_t myOriQz = granData->oriQz[myOwner];
                 // F is in global frame, but it needs to be in local to coordinate with moi and cntPnt
+                float3 myF = forceB;
                 applyOriQToVector3(myF, make_float4(-myOriQx, -myOriQy, -myOriQz, myOriQw));
                 applyOriQToVector3(torqueB, make_float4(-myOriQx, -myOriQy, -myOriQz, myOriQw));
-                const float3 angAcc = (cross(myCntPnt, myF) + torqueB) / myMOI;
-                atomicAdd(granData->alphaX + myOwner, angAcc.x);
-                atomicAdd(granData->alphaY + myOwner, angAcc.y);
-                atomicAdd(granData->alphaZ + myOwner, angAcc.z);
+                angAcc = (cross(myCntPnt, myF) + torqueB) / myMOI;
             }
         }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        if (threadIdx.x < numWarps) {
+            s_hotOwner[threadIdx.x] = deme::NULL_BODYID;
+        }
+        if (threadIdx.x == 0u) {
+            s_anyHot = 0u;
+        }
+        __syncthreads();
+
+        const bool hasContrib =
+            valid && (linAcc.x != 0.f || linAcc.y != 0.f || linAcc.z != 0.f || angAcc.x != 0.f || angAcc.y != 0.f ||
+                      angAcc.z != 0.f);
+        if (hasContrib) {
+            unsigned int peerCount = 1u;
+            if (reduceOwnerAccInWarp(ownerB, linAcc, angAcc, peerCount)) {
+                if (peerCount > 16u && warpId < MAX_WARPS) {
+                    s_hotOwner[warpId] = ownerB;
+                    s_hotLin[warpId] = linAcc;
+                    s_hotAng[warpId] = angAcc;
+                    s_anyHot = 1u;
+                } else {
+                    atomicAddOwnerAccDirect(granData->aX, granData->aY, granData->aZ, granData->alphaX,
+                                            granData->alphaY, granData->alphaZ, ownerB, linAcc, angAcc);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_anyHot != 0u && threadIdx.x == 0u) {
+            for (unsigned int i = 0u; i < numWarps; ++i) {
+                const deme::bodyID_t o = s_hotOwner[i];
+                if (o == deme::NULL_BODYID) {
+                    continue;
+                }
+                float3 sumLin = s_hotLin[i];
+                float3 sumAng = s_hotAng[i];
+                for (unsigned int j = i + 1u; j < numWarps; ++j) {
+                    if (s_hotOwner[j] == o) {
+                        sumLin.x += s_hotLin[j].x;
+                        sumLin.y += s_hotLin[j].y;
+                        sumLin.z += s_hotLin[j].z;
+                        sumAng.x += s_hotAng[j].x;
+                        sumAng.y += s_hotAng[j].y;
+                        sumAng.z += s_hotAng[j].z;
+                        s_hotOwner[j] = deme::NULL_BODYID;
+                    }
+                }
+                atomicAddOwnerAccDirect(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
+                                        granData->alphaZ, o, sumLin, sumAng);
+            }
+        }
+#else
+        if (valid) {
+            atomicAddOwnerAccDirect(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
+                                    granData->alphaZ, ownerB, linAcc, angAcc);
+        }
+#endif
     }
 }
 

@@ -25,14 +25,17 @@ if (overlapDepth > 0) {
     const float mass_eff = (AOwnerMass * BOwnerMass) / (AOwnerMass + BOwnerMass);
 
     // Contact radius (radial distance from contact center axis) called cnt_rad, computed from area
-    const float cnt_rad = sqrtf(overlapArea / deme::PI);
+    constexpr float inv_pi = static_cast<float>(1.0 / deme::PI);
+    constexpr float pi_sq = static_cast<float>(deme::PI_SQUARED);
+    constexpr float tiny_f = static_cast<float>(DEME_TINY_FLOAT);
+    const float cnt_rad = sqrtf(static_cast<float>(overlapArea) * inv_pi);
     const float Sn = 2.f * E_cnt * cnt_rad;
 
-    const float loge = (CoR_cnt < DEME_TINY_FLOAT) ? log(DEME_TINY_FLOAT) : log(CoR_cnt);
-    const float beta = loge / sqrt(loge * loge + deme::PI_SQUARED);
+    const float loge = (CoR_cnt < tiny_f) ? logf(tiny_f) : logf(CoR_cnt);
+    const float beta = loge / sqrtf(loge * loge + pi_sq);
 
     const float k_n = (2.f / 3.f) * Sn;
     const float gamma_n = (2.f * sqrtf(5.f / 6.f)) * beta * sqrtf(Sn * mass_eff);
 
-    force += (k_n * overlapDepth + gamma_n * projection) * B2A;
+    force += (k_n * static_cast<float>(overlapDepth) + gamma_n * projection) * B2A;
 }

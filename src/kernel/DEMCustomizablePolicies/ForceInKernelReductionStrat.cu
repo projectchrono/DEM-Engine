@@ -19,19 +19,23 @@ float3 torqueB = B_only_torque;
             static_cast<int>(bad_cp));
     }
 
-    atomicAdd(granData->aX + AOwner, forceA.x / AOwnerMass);
-    atomicAdd(granData->aY + AOwner, forceA.y / AOwnerMass);
-    atomicAdd(granData->aZ + AOwner, forceA.z / AOwnerMass);
-
-    // Direct torque contributes angular acceleration independently of the contact force
-    float3 myF = forceA;
-    // F is in global frame, but it needs to be in local to coordinate with moi and cntPnt
-    applyOriQToVector3(myF, make_float4(-AOriQ.x, -AOriQ.y, -AOriQ.z, AOriQ.w));
-    applyOriQToVector3(torqueA, make_float4(-AOriQ.x, -AOriQ.y, -AOriQ.z, AOriQ.w));
-    const float3 angAcc = (cross(locCPA, myF) + torqueA) / AOwnerMOI;
-    atomicAdd(granData->alphaX + AOwner, angAcc.x);
-    atomicAdd(granData->alphaY + AOwner, angAcc.y);
-    atomicAdd(granData->alphaZ + AOwner, angAcc.z);
+    float3 linAccA = make_float3(0.f, 0.f, 0.f);
+    float3 angAccA = make_float3(0.f, 0.f, 0.f);
+    const bool hasForceA = (forceA.x != 0.f || forceA.y != 0.f || forceA.z != 0.f);
+    const bool hasTorqueA = (torqueA.x != 0.f || torqueA.y != 0.f || torqueA.z != 0.f);
+    if (hasForceA) {
+        linAccA = forceA / AOwnerMass;
+    }
+    if (hasForceA || hasTorqueA) {
+        // Direct torque contributes angular acceleration independently of the contact force.
+        // F is in global frame, but it needs to be in local to coordinate with moi and cntPnt.
+        float3 myF = forceA;
+        applyOriQToVector3(myF, make_float4(-AOriQ.x, -AOriQ.y, -AOriQ.z, AOriQ.w));
+        applyOriQToVector3(torqueA, make_float4(-AOriQ.x, -AOriQ.y, -AOriQ.z, AOriQ.w));
+        angAccA = (cross(locCPA, myF) + torqueA) / AOwnerMOI;
+    }
+    atomicAddOwnerAccWarpReduced(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
+                                 granData->alphaZ, AOwner, linAccA, angAccA);
 }
 
 // Take care of B
@@ -46,17 +50,21 @@ float3 torqueB = B_only_torque;
             static_cast<int>(bad_cp));
     }
 
-    atomicAdd(granData->aX + BOwner, forceB.x / BOwnerMass);
-    atomicAdd(granData->aY + BOwner, forceB.y / BOwnerMass);
-    atomicAdd(granData->aZ + BOwner, forceB.z / BOwnerMass);
-
-    // Direct torque contributes angular acceleration independently of the contact force
-    float3 myF = forceB;
-    // F is in global frame, but it needs to be in local to coordinate with moi and cntPnt
-    applyOriQToVector3(myF, make_float4(-BOriQ.x, -BOriQ.y, -BOriQ.z, BOriQ.w));
-    applyOriQToVector3(torqueB, make_float4(-BOriQ.x, -BOriQ.y, -BOriQ.z, BOriQ.w));
-    const float3 angAcc = (cross(locCPB, myF) + torqueB) / BOwnerMOI;
-    atomicAdd(granData->alphaX + BOwner, angAcc.x);
-    atomicAdd(granData->alphaY + BOwner, angAcc.y);
-    atomicAdd(granData->alphaZ + BOwner, angAcc.z);
+    float3 linAccB = make_float3(0.f, 0.f, 0.f);
+    float3 angAccB = make_float3(0.f, 0.f, 0.f);
+    const bool hasForceB = (forceB.x != 0.f || forceB.y != 0.f || forceB.z != 0.f);
+    const bool hasTorqueB = (torqueB.x != 0.f || torqueB.y != 0.f || torqueB.z != 0.f);
+    if (hasForceB) {
+        linAccB = forceB / BOwnerMass;
+    }
+    if (hasForceB || hasTorqueB) {
+        // Direct torque contributes angular acceleration independently of the contact force.
+        // F is in global frame, but it needs to be in local to coordinate with moi and cntPnt.
+        float3 myF = forceB;
+        applyOriQToVector3(myF, make_float4(-BOriQ.x, -BOriQ.y, -BOriQ.z, BOriQ.w));
+        applyOriQToVector3(torqueB, make_float4(-BOriQ.x, -BOriQ.y, -BOriQ.z, BOriQ.w));
+        angAccB = (cross(locCPB, myF) + torqueB) / BOwnerMOI;
+    }
+    atomicAddOwnerAccWarpReduced(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
+                                 granData->alphaZ, BOwner, linAccB, angAccB);
 }
