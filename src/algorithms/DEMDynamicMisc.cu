@@ -253,8 +253,10 @@ __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
         return;
     }
 
-    // Pass 1: area-weighted normal voting + zero-area fallback candidate.
-    float3 votedSum = make_float3(0.0f, 0.0f, 0.0f);
+    // Pass 1: accumulate area-weighted normals in double3 together with total weight magnitude
+    // so near-cancellation detection is scale-relative and invariant to reduction order.
+    double3 votedSum = make_double3(0.0, 0.0, 0.0);
+    double votedWeightMag = 0.0;
     bool hasBest = false;
     double bestPen = 0.0;
     contactPairs_t bestIdx = beg;
@@ -264,10 +266,12 @@ __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
         const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
         const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
 
-        const float3 wn = make_float3(normal.x * area, normal.y * area, normal.z * area);
+        const double3 wn = make_double3(static_cast<double>(normal.x) * area, static_cast<double>(normal.y) * area,
+                                        static_cast<double>(normal.z) * area);
         votedSum.x += wn.x;
         votedSum.y += wn.y;
         votedSum.z += wn.z;
+        votedWeightMag += sqrt(wn.x * wn.x + wn.y * wn.y + wn.z * wn.z);
 
         if (isBetterMaxNegative(pen, id, hasBest, bestPen, bestIdx)) {
             hasBest = true;
@@ -276,8 +280,18 @@ __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
         }
     }
 
-    const float len2 = length2(votedSum);
-    const float3 vn = (len2 > 0.f) ? (votedSum * rsqrtf(len2)) : make_float3(0.0f, 0.0f, 0.0f);
+    constexpr double PATCH_VOTE_CANCEL_REL_TOL = 1e-12;
+    constexpr double PATCH_VOTE_DBL_EPS = 2.220446049250313e-16;
+    const double len = sqrt(votedSum.x * votedSum.x + votedSum.y * votedSum.y + votedSum.z * votedSum.z);
+    const double cancelTol =
+        (PATCH_VOTE_CANCEL_REL_TOL + 4.0 * PATCH_VOTE_DBL_EPS * static_cast<double>(end - beg)) * votedWeightMag;
+    const bool hasVotedNormal = (len > cancelTol);
+    float3 vn = make_float3(0.0f, 0.0f, 0.0f);
+    if (hasVotedNormal) {
+        const double invLen = 1.0 / len;
+        vn = make_float3(static_cast<float>(votedSum.x * invLen), static_cast<float>(votedSum.y * invLen),
+                         static_cast<float>(votedSum.z * invLen));
+    }
 
     // Pass 2: project primitive quantities onto the voted normal and accumulate patch totals.
     double totalArea = 0.0;
@@ -285,7 +299,7 @@ __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
     double totalWeight = 0.0;
     double3 weightedCP = make_double3(0.0, 0.0, 0.0);
 
-    if (len2 > 0.f) {
+    if (hasVotedNormal) {
         for (contactPairs_t id = beg; id < end; ++id) {
             const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
             double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
@@ -381,9 +395,10 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
         return;
     }
 
-    __shared__ float s_votedX[BLOCK_THREADS];
-    __shared__ float s_votedY[BLOCK_THREADS];
-    __shared__ float s_votedZ[BLOCK_THREADS];
+    __shared__ double s_votedX[BLOCK_THREADS];
+    __shared__ double s_votedY[BLOCK_THREADS];
+    __shared__ double s_votedZ[BLOCK_THREADS];
+    __shared__ double s_votedMag[BLOCK_THREADS];
     __shared__ double s_bestPen[BLOCK_THREADS];
     __shared__ contactPairs_t s_bestIdx[BLOCK_THREADS];
     __shared__ unsigned char s_hasBest[BLOCK_THREADS];
@@ -395,8 +410,9 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
     __shared__ double s_cpY[BLOCK_THREADS];
     __shared__ double s_cpZ[BLOCK_THREADS];
 
-    // Pass 1: per-thread stride over [beg, end) for voted normal and max-negative fallback.
-    float3 votedSum = make_float3(0.0f, 0.0f, 0.0f);
+    // Pass 1: per-thread stride over [beg, end) for double3 voted normal, weight magnitude, and fallback candidate.
+    double3 votedSum = make_double3(0.0, 0.0, 0.0);
+    double votedWeightMag = 0.0;
     bool hasBest = false;
     double bestPen = 0.0;
     contactPairs_t bestIdx = beg;
@@ -406,10 +422,12 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
         const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
         const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
 
-        const float3 wn = make_float3(normal.x * area, normal.y * area, normal.z * area);
+        const double3 wn = make_double3(static_cast<double>(normal.x) * area, static_cast<double>(normal.y) * area,
+                                        static_cast<double>(normal.z) * area);
         votedSum.x += wn.x;
         votedSum.y += wn.y;
         votedSum.z += wn.z;
+        votedWeightMag += sqrt(wn.x * wn.x + wn.y * wn.y + wn.z * wn.z);
 
         if (isBetterMaxNegative(pen, id, hasBest, bestPen, bestIdx)) {
             hasBest = true;
@@ -421,6 +439,7 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
     s_votedX[tid] = votedSum.x;
     s_votedY[tid] = votedSum.y;
     s_votedZ[tid] = votedSum.z;
+    s_votedMag[tid] = votedWeightMag;
     s_bestPen[tid] = bestPen;
     s_bestIdx[tid] = bestIdx;
     s_hasBest[tid] = hasBest ? 1 : 0;
@@ -431,6 +450,7 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
             s_votedX[tid] += s_votedX[tid + stride];
             s_votedY[tid] += s_votedY[tid + stride];
             s_votedZ[tid] += s_votedZ[tid + stride];
+            s_votedMag[tid] += s_votedMag[tid + stride];
             if (s_hasBest[tid + stride] &&
                 isBetterMaxNegative(s_bestPen[tid + stride], s_bestIdx[tid + stride], s_hasBest[tid] != 0,
                                     s_bestPen[tid], s_bestIdx[tid])) {
@@ -442,9 +462,21 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
         __syncthreads();
     }
 
-    const float3 blockVotedSum = make_float3(s_votedX[0], s_votedY[0], s_votedZ[0]);
-    const float len2 = length2(blockVotedSum);
-    const float3 vn = (len2 > 0.f) ? (blockVotedSum * rsqrtf(len2)) : make_float3(0.0f, 0.0f, 0.0f);
+    constexpr double PATCH_VOTE_CANCEL_REL_TOL = 1e-12;
+    constexpr double PATCH_VOTE_DBL_EPS = 2.220446049250313e-16;
+    const double3 blockVotedSum = make_double3(s_votedX[0], s_votedY[0], s_votedZ[0]);
+    const double blockVotedMag = s_votedMag[0];
+    const double len =
+        sqrt(blockVotedSum.x * blockVotedSum.x + blockVotedSum.y * blockVotedSum.y + blockVotedSum.z * blockVotedSum.z);
+    const double cancelTol =
+        (PATCH_VOTE_CANCEL_REL_TOL + 4.0 * PATCH_VOTE_DBL_EPS * static_cast<double>(end - beg)) * blockVotedMag;
+    const bool hasVotedNormal = (len > cancelTol);
+    float3 vn = make_float3(0.0f, 0.0f, 0.0f);
+    if (hasVotedNormal) {
+        const double invLen = 1.0 / len;
+        vn = make_float3(static_cast<float>(blockVotedSum.x * invLen), static_cast<float>(blockVotedSum.y * invLen),
+                         static_cast<float>(blockVotedSum.z * invLen));
+    }
 
     // Pass 2: project primitive quantities onto the voted normal and reduce across the block.
     double totalArea = 0.0;
@@ -452,7 +484,7 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
     double totalWeight = 0.0;
     double3 weightedCP = make_double3(0.0, 0.0, 0.0);
 
-    if (len2 > 0.f) {
+    if (hasVotedNormal) {
         for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
             const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
             double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);

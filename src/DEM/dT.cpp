@@ -3373,25 +3373,35 @@ inline void DEMDynamicThread::unpack_impl() {
     cubPrefixScan<contactPairs_t, contactPairs_t>(typeCounts, typeStartOffsetsPatch.device(), m_numExistingTypes,
                                                   streamInfo.stream, solverScratchSpace);
 
-    // Build CSR patch -> primitive range offsets once per kT contact-list update (for scenes with mesh geometries).
+    // Build CSR patch -> primitive range offsets once per kT contact-list update, only when mesh contacts exist.
     const contactPairs_t nPrim = static_cast<contactPairs_t>(*solverScratchSpace.numPrimitiveContacts);
     const contactPairs_t nPatch = static_cast<contactPairs_t>(*solverScratchSpace.numContacts);
-    bool builtPatchOffsets = false;
+    bool hasMeshContacts = false;
     if (simParams->nTriGM > 0 && nPrim > 0 && nPatch > 0) {
+        for (size_t i = 0; i < m_numExistingTypes; ++i) {
+            const contact_t ct = existingContactTypes[i];
+            if (ct == SPHERE_TRIANGLE_CONTACT || ct == TRIANGLE_TRIANGLE_CONTACT ||
+                ct == TRIANGLE_ANALYTICAL_CONTACT) {
+                hasMeshContacts = true;
+                break;
+            }
+        }
+    }
+    if (hasMeshContacts) {
         DEME_DEVICE_ARRAY_RESIZE(patchPrimOffsets, nPatch + 1);
         buildPatchPrimOffsets(granData->geomToPatchMap, patchPrimOffsets.data(), nPrim, nPatch, streamInfo.stream);
         computeMaxPrimsPerPatchByType(patchPrimOffsets.data(), granData->contactTypePatch, nPatch,
                                       patchMaxPrimsByMeshType.device(), streamInfo.stream);
         patchMaxPrimsByMeshType.toHostAsync(streamInfo.stream);
-        builtPatchOffsets = true;
     } else {
-        patchMaxPrimsByMeshType.setVal(0, 0);
-        patchMaxPrimsByMeshType.setVal(0, 1);
-        patchMaxPrimsByMeshType.setVal(0, 2);
+        // Host-only reset: avoids synchronous H2D transfers when no mesh contacts are active.
+        patchMaxPrimsByMeshType[0] = 0;
+        patchMaxPrimsByMeshType[1] = 0;
+        patchMaxPrimsByMeshType[2] = 0;
     }
 
     typeStartOffsetsPatch.toHost();
-    if (builtPatchOffsets) {
+    if (hasMeshContacts) {
         DEME_GPU_CALL(cudaStreamSynchronize(streamInfo.stream));
     }
     typeStartCountPatchMap.SetAll({0, 0});
