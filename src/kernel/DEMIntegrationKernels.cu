@@ -3,6 +3,62 @@
 #include <DEM/Defines.h>
 _kernelIncludes_;
 
+constexpr bool useGyroscopicTerm = _useGyroscopicTerm_;
+_moiDefs_;
+
+// Euler's body-frame equations at the midpoint have the form m = b + c * (my*mz, mz*mx, mx*my).
+// b includes half the applied velocity increment. Accumulate only the gyroscopic correction
+// to avoid subtracting two nearly equal spins and leave the stored contact accelerations intact.
+inline __device__ float3 gyroscopicIncrement(float3 b, float3 c, deme::bodyID_t ownerID) {
+    float3 m = b;
+    float3 correction = make_float3(0.f);
+    float3 residual = c * make_float3(m.y * m.z, m.z * m.x, m.x * m.y);
+
+    // Solve the three coupled equations by Newton iteration. One solve is exact for a symmetric
+    // top. Triaxial bodies typically need one or two solves at DEM time steps.
+    if (residual.x == 0.f && residual.y == 0.f && residual.z == 0.f)
+        return correction;
+    constexpr int MAX_NEWTON_STEPS = 5;
+    constexpr float REL_TOL = 1e-7f;  // Single-precision relative accuracy in the midpoint spin.
+    for (int iter = 0; iter < MAX_NEWTON_STEPS; ++iter) {
+        // Columns of the Jacobian of m - b - c * (my*mz, mz*mx, mx*my).
+        const float3 x = make_float3(1.f, -c.y * m.z, -c.z * m.y);
+        const float3 y = make_float3(-c.x * m.z, 1.f, -c.z * m.x);
+        const float3 z = make_float3(-c.x * m.y, -c.y * m.x, 1.f);
+        const float3 yz = cross(y, z);
+        const float det = dot(x, yz);
+        if (fabsf(det) < REL_TOL)
+            break;
+        const float3 d = make_float3(dot(residual, yz), dot(residual, cross(z, x)), dot(residual, cross(x, y))) / det;
+        correction += d;
+        m = b + correction;
+
+        // Newton cancels the constant and linear terms exactly. Use the quadratic remainder
+        // to avoid subtracting nearly equal angular velocities when testing convergence.
+        residual = c * make_float3(d.y * d.z, d.z * d.x, d.x * d.y);
+        if (isfinite3(m) && dot(residual, residual) <= REL_TOL * REL_TOL * dot(m, m))
+            return 2.f * correction;
+    }
+    DEME_ABORT_KERNEL("Gyroscopic midpoint solve failed for owner %llu. Check inertia and reduce the time step.\n",
+                      static_cast<unsigned long long>(ownerID));
+    return make_float3(0.f);
+}
+
+// Use the equivalent diagonal inertia once per combined body. The master reimposes member motion
+// after integration, so members must not provide independent gyroscopic contributions.
+inline __device__ float3 integrationMOI(deme::bodyID_t myOwner,
+                                        const deme::DEMSimParams* simParams,
+                                        const deme::DEMDataDT* granData) {
+    if (simParams->nCombinedOwners > 0) {
+        const deme::bodyID_t master = granData->ownerCombinedMaster[myOwner];
+        if (master != deme::NULL_BODYID)
+            return master == myOwner ? granData->ownerCombinedMasterMOI[master] : make_float3(0.f);
+    }
+    float3 myMOI;
+    _moiAcqStrat_;
+    return myMOI;
+}
+
 // Apply presecibed velocity and report whether the `true' physics should be skipped, rather than added on top of
 // that
 template <typename T1, typename T2, typename T3, typename T4>
@@ -172,22 +228,41 @@ inline __device__ void integrateVelPos(deme::bodyID_t ownerID,
 
         if (!RotVelXPrescribed) {
             omgBar_update.x = (granData->alphaX[ownerID] + extra_angAcc.x) * h;
-            granData->omgBarX[ownerID] += omgBar_update.x;
         } else {
             old_omgBar.x = granData->omgBarX[ownerID];
         }
         if (!RotVelYPrescribed) {
             omgBar_update.y = (granData->alphaY[ownerID] + extra_angAcc.y) * h;
-            granData->omgBarY[ownerID] += omgBar_update.y;
         } else {
             old_omgBar.y = granData->omgBarY[ownerID];
         }
         if (!RotVelZPrescribed) {
             omgBar_update.z = (granData->alphaZ[ownerID] + extra_angAcc.z) * h;
-            granData->omgBarZ[ownerID] += omgBar_update.z;
         } else {
             old_omgBar.z = granData->omgBarZ[ownerID];
         }
+
+        if constexpr (useGyroscopicTerm) {
+            // Couple all axes using the same post-prescription state, even on steps without contacts.
+            // A prescribed axis drives the other two but receives no velocity increment itself.
+            if (!(RotVelXPrescribed && RotVelYPrescribed && RotVelZPrescribed)) {
+                const float3 moi = integrationMOI(ownerID, simParams, granData);
+                // Equal moments cancel exactly. Zero inertia also marks skipped combined members.
+                if ((moi.x != moi.y || moi.y != moi.z) && moi.x > 0.f && moi.y > 0.f && moi.z > 0.f) {
+                    const float3 c = 0.5f * h *
+                                     make_float3(RotVelXPrescribed ? 0.f : (moi.y - moi.z) / moi.x,
+                                                 RotVelYPrescribed ? 0.f : (moi.z - moi.x) / moi.y,
+                                                 RotVelZPrescribed ? 0.f : (moi.x - moi.y) / moi.z);
+                    omgBar_update += gyroscopicIncrement(old_omgBar + 0.5f * omgBar_update, c, ownerID);
+                }
+            }
+        }
+        if (!RotVelXPrescribed)
+            granData->omgBarX[ownerID] += omgBar_update.x;
+        if (!RotVelYPrescribed)
+            granData->omgBarY[ownerID] += omgBar_update.y;
+        if (!RotVelZPrescribed)
+            granData->omgBarZ[ownerID] += omgBar_update.z;
 
         // We need to set v and omgBar, and they will be used in position/quaternion update
         _integrationVelocityPassOnStrategy_;

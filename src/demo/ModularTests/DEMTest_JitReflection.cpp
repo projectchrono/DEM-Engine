@@ -16,7 +16,7 @@ namespace {
 std::array<std::string, 6> reflectTypes() {
     return {jitify::reflection::reflect<int>(),      jitify::reflection::reflect<unsigned int>(),
             jitify::reflection::reflect<float>(),    jitify::reflection::reflect<const float*>(),
-            jitify::reflection::reflect<double**>(), jitify::reflection::reflect<const int(&)[3]>()};
+            jitify::reflection::reflect<double**>(), jitify::reflection::reflect<const int (&)[3]>()};
 }
 }  // namespace
 

@@ -75,7 +75,9 @@ __device__ __forceinline__ void calculatePatchContactForces_impl(deme::DEMSimPar
         float3 myRelPos;
         float myRadius;
         // Get my component offset info from either jitified arrays or global memory
-        { _componentAcqStrat_; }
+        {
+            _componentAcqStrat_;
+        }
 
         // Get my mass info
         {
@@ -221,7 +223,9 @@ __device__ __forceinline__ void calculatePatchContactForces_impl(deme::DEMSimPar
     if (ContactType != deme::NOT_A_CONTACT) {
         // The force model is user-specifiable
         // NOTE!! "force" and all wildcards must be properly set by this piece of code
-        { _DEMForceModel_; }
+        {
+            _DEMForceModel_;
+        }
 
         // If force model modifies owner wildcards, write them back here
         _forceModelOwnerWildcardWrite_;

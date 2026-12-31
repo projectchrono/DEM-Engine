@@ -282,8 +282,10 @@ class Logger : private NonCopyable, public Singleton<Logger> {
         }                                                                 \
     }
 
-#define DEME_GPU_CALL_WATCH_BETA(res) \
-    { gpu_assert_watch_beta((res), __FILE__, __LINE__, *(stateParams.maxVel), *(stateParams.maxAngVel), true); }
+#define DEME_GPU_CALL_WATCH_BETA(res)                                                                            \
+    {                                                                                                            \
+        gpu_assert_watch_beta((res), __FILE__, __LINE__, *(stateParams.maxVel), *(stateParams.maxAngVel), true); \
+    }
 
 inline bool gpu_assert_watch_beta(cudaError_t code,
                                   const char* filename,

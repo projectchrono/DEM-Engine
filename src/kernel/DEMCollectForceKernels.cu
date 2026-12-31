@@ -67,7 +67,9 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
             // Get my mass info from either jitified arrays or global memory
             // Outputs myMass
             // Use an input named exactly `myOwner' which is the id of this owner
-            { _massAcqStrat_; }
+            {
+                _massAcqStrat_;
+            }
 
             if (!isfinite3(forceA) || !isfinite3(torqueA)) {
                 DEME_ABORT_KERNEL("forceToAcc found invalid force/torque for A: contact %llu, owner %llu, type %u.\n",
@@ -84,7 +86,9 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
             if (myF.x != 0.f || myF.y != 0.f || myF.z != 0.f || torqueA.x != 0.f || torqueA.y != 0.f ||
                 torqueA.z != 0.f) {
                 float3 myMOI;
-                { _moiAcqStrat_; }
+                {
+                    _moiAcqStrat_;
+                }
                 const float3 myCntPnt = granData->contactPointGeometryA[myID];
                 if (!isfinite3(myCntPnt)) {
                     DEME_ABORT_KERNEL(
@@ -116,7 +120,9 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
             // Get my mass info from either jitified arrays or global memory
             // Outputs myMass
             // Use an input named exactly `myOwner' which is the id of this owner
-            { _massAcqStrat_; }
+            {
+                _massAcqStrat_;
+            }
 
             if (!isfinite3(forceB) || !isfinite3(torqueB)) {
                 DEME_ABORT_KERNEL("forceToAcc found invalid force/torque for B: contact %llu, owner %llu, type %u.\n",
@@ -133,7 +139,9 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
             if (myF.x != 0.f || myF.y != 0.f || myF.z != 0.f || torqueB.x != 0.f || torqueB.y != 0.f ||
                 torqueB.z != 0.f) {
                 float3 myMOI;
-                { _moiAcqStrat_; }
+                {
+                    _moiAcqStrat_;
+                }
                 const float3 myCntPnt = granData->contactPointGeometryB[myID];
                 if (!isfinite3(myCntPnt)) {
                     DEME_ABORT_KERNEL(

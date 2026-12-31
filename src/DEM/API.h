@@ -162,6 +162,13 @@ class DEMSolver {
     /// @note After initialization, call UpdateSimParams() for this change to take effect in the workers.
     void SetIntegrator(TIME_INTEGRATOR intg) { m_integrator = intg; }
 
+    /// Include gyroscopic coupling in body-frame angular velocity updates (default true).
+    /// Call before Initialize(). Disable only to reproduce the legacy torque-only update.
+    void SetUseGyroscopicTerm(bool use = true) {
+        assertSysNotInit("SetUseGyroscopicTerm");
+        m_use_gyroscopic_term = use;
+    }
+
     /// Return whether this simulation system is initialized
     bool GetInitStatus() const { return sys_initialized; }
 
@@ -2272,6 +2279,7 @@ class DEMSolver {
 
     // Integrator type
     TIME_INTEGRATOR m_integrator = TIME_INTEGRATOR::EXTENDED_TAYLOR;
+    bool m_use_gyroscopic_term = true;
 
     // The force model which will be used
     std::shared_ptr<DEMForceModel> m_force_model =

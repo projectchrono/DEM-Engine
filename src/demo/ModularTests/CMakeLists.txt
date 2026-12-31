@@ -20,6 +20,7 @@ SET(MODULAR_TESTS
 		DEMTest_ContactArea
 		DEMTest_ContactResistance
 		DEMTest_SpinningCube
+		DEMTest_TorqueFreeRotation
 		DEMTest_ContactOutputSnapshot
 		DEMTest_ContactIslandFlooding
 		DEMTest_ConeGrazingPlane

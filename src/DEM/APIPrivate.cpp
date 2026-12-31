@@ -736,12 +736,12 @@ void DEMSolver::reportInitStats() const {
     }
 
     // Debug outputs
-    DEME_DEBUG_EXEC(printf("These owners are tracked: ");
-                    for (const auto& tracked
-                         : m_tracked_objs) { printf("%zu, ", (size_t)tracked->ownerID); } printf("\n"););
-    DEME_DEBUG_EXEC(printf("Meshes' owner--offset pairs: ");
-                    for (const auto& mesh
-                         : m_meshes) { printf("{%zu, %u}, ", (size_t)mesh->owner, mesh->cache_offset); } printf("\n"););
+    DEME_DEBUG_EXEC(printf("These owners are tracked: "); for (const auto& tracked : m_tracked_objs) {
+        printf("%zu, ", (size_t)tracked->ownerID);
+    } printf("\n"););
+    DEME_DEBUG_EXEC(printf("Meshes' owner--offset pairs: "); for (const auto& mesh : m_meshes) {
+        printf("{%zu, %u}, ", (size_t)mesh->owner, mesh->cache_offset);
+    } printf("\n"););
 }
 
 void DEMSolver::preprocessAnalyticalObjs() {
@@ -2383,6 +2383,7 @@ inline void DEMSolver::equipIntegrationScheme(std::unordered_map<std::string, st
 }
 
 inline void DEMSolver::equipSimParams(std::unordered_map<std::string, std::string>& strMap) {
+    strMap["_useGyroscopicTerm_"] = m_use_gyroscopic_term ? "true" : "false";
     strMap["_nvXp2_"] = std::to_string(nvXp2);
     strMap["_nvYp2_"] = std::to_string(nvYp2);
     strMap["_nvZp2_"] = std::to_string(nvZp2);

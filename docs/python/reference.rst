@@ -2469,6 +2469,15 @@ DEMSolver
       Control whether angular velocity contributes to the contact detection margin.
 
 
+.. py:method:: DEMSolver.SetUseGyroscopicTerm
+
+   .. code-block:: text
+
+      SetUseGyroscopicTerm(self: deme._deme.DEMSolver, use: bool = True) -> None
+
+      Include gyroscopic coupling in body-frame angular velocity updates. Call before Initialize(). Disable only to reproduce the legacy torque-only update.
+
+
 .. py:method:: DEMSolver.SetVerbosity
 
    .. code-block:: text

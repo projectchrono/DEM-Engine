@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.1
+
+- Gyroscopic coupling is enabled by default. Bodies with unequal principal
+  moments can now precess between contacts. To reproduce legacy trajectories,
+  call `SetUseGyroscopicTerm(false)` before `Initialize()` (`False` in Python).
+
 ## 3.2.0
 
 ### Breaking changes
