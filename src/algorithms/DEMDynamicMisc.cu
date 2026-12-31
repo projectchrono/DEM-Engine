@@ -153,23 +153,15 @@ __global__ void computeMaxPrimsPerPatchByType_impl(const contactPairs_t* patchPr
                                                    const contact_t* contactTypePatch,
                                                    contactPairs_t nPatch,
                                                    contactPairs_t* maxPrimsByMeshType) {
-    __shared__ contactPairs_t s_max[3];
-    if (threadIdx.x < 3) {
+    __shared__ contactPairs_t s_max[NUM_MESH_CONTACT_TYPES];
+    if (threadIdx.x < NUM_MESH_CONTACT_TYPES) {
         s_max[threadIdx.x] = 0;
     }
     __syncthreads();
 
     const contactPairs_t p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p < nPatch) {
-        const contact_t ct = contactTypePatch[p];
-        int slot = -1;
-        if (ct == SPHERE_TRIANGLE_CONTACT) {
-            slot = 0;
-        } else if (ct == TRIANGLE_TRIANGLE_CONTACT) {
-            slot = 1;
-        } else if (ct == TRIANGLE_ANALYTICAL_CONTACT) {
-            slot = 2;
-        }
+        const int slot = meshContactSlot(contactTypePatch[p]);
         if (slot >= 0) {
             const contactPairs_t len = patchPrimOffsets[p + 1] - patchPrimOffsets[p];
             atomicMax(&s_max[slot], len);
@@ -177,7 +169,7 @@ __global__ void computeMaxPrimsPerPatchByType_impl(const contactPairs_t* patchPr
     }
     __syncthreads();
 
-    if (threadIdx.x < 3 && s_max[threadIdx.x] > 0) {
+    if (threadIdx.x < NUM_MESH_CONTACT_TYPES && s_max[threadIdx.x] > 0) {
         atomicMax(&maxPrimsByMeshType[threadIdx.x], s_max[threadIdx.x]);
     }
 }
@@ -187,7 +179,9 @@ void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
                                    contactPairs_t nPatch,
                                    contactPairs_t* maxPrimsByMeshType,
                                    cudaStream_t& this_stream) {
-    DEME_GPU_CALL_ASYNC(cudaMemsetAsync(maxPrimsByMeshType, 0, 3 * sizeof(contactPairs_t), this_stream), this_stream);
+    DEME_GPU_CALL_ASYNC(
+        cudaMemsetAsync(maxPrimsByMeshType, 0, NUM_MESH_CONTACT_TYPES * sizeof(contactPairs_t), this_stream),
+        this_stream);
     if (nPatch == 0) {
         return;
     }
@@ -197,17 +191,37 @@ void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
     DEME_GPU_DEBUG_SYNC(this_stream);
 }
 
+// Fallback index of a vote that has not seen any primitive yet.
+constexpr contactPairs_t NO_PRIMITIVE = NULL_MAPPING_PARTNER;
+
+// Pass 1 (voting) result for some or all primitives of a patch. Like PatchTotals, it has no member initializers because
+// __shared__ variables do not allow them.
+struct PatchVote {
+    double3 weightedNormal;  // Sum of area-weighted primitive normals
+    double weightMag;        // Sum of the magnitudes of those weighted normals
+    double bestPen;          // Penetration of the zero-area fallback primitive
+    contactPairs_t bestIdx;  // Index of the zero-area fallback primitive, or NO_PRIMITIVE
+};
+
+// Pass 2 (projection onto the voted normal) result for some or all primitives of a patch.
+struct PatchTotals {
+    double area;         // Sum of projected areas
+    double maxPen;       // Largest projected penetration
+    double weight;       // Sum of primitive weights (projected area * projected penetration)
+    double3 weightedCP;  // Sum of primitive contact points scaled by their weights
+};
+
 // Strict total order for zero-area fallback primitive selection:
 //   1. Prefer negative penetrations over non-negative penetrations.
 //   2. Among negative penetrations, prefer the largest (closest to 0).
 //   3. Among non-negative penetrations, prefer the smallest.
 //   4. Break exact ties deterministically by smaller primitive contact index.
+// Every candidate is better than NO_PRIMITIVE.
 __device__ __forceinline__ bool isBetterMaxNegative(double candPen,
                                                     contactPairs_t candIdx,
-                                                    bool hasBest,
                                                     double bestPen,
                                                     contactPairs_t bestIdx) {
-    if (!hasBest) {
+    if (bestIdx == NO_PRIMITIVE) {
         return true;
     }
     if (candPen < 0.0 && bestPen < 0.0) {
@@ -222,6 +236,136 @@ __device__ __forceinline__ bool isBetterMaxNegative(double candPen,
     return (candPen < bestPen) || (candPen == bestPen && candIdx < bestIdx);
 }
 
+// Pass 1 over primitives first, first + stride, ... below end: accumulate area-weighted normals in double3 together
+// with total weight magnitude so near-cancellation detection is scale-relative and invariant to reduction order, and
+// pick the zero-area fallback primitive.
+__device__ __forceinline__ PatchVote votePrimitives(const DEMDataDT* granData,
+                                                    contactPairs_t first,
+                                                    contactPairs_t end,
+                                                    contactPairs_t stride) {
+    PatchVote vote = {make_double3(0.0, 0.0, 0.0), 0.0, 0.0, NO_PRIMITIVE};
+    for (contactPairs_t id = first; id < end; id += stride) {
+        const float3 normal = granData->contactForcesA[id];
+        const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
+        const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
+
+        const double3 wn = to_double3(normal) * area;
+        vote.weightedNormal += wn;
+        vote.weightMag += length(wn);
+
+        if (isBetterMaxNegative(pen, id, vote.bestPen, vote.bestIdx)) {
+            vote.bestPen = pen;
+            vote.bestIdx = id;
+        }
+    }
+    return vote;
+}
+
+// Normalize the vote of a whole patch. Returns false, with a zero normal, if the primitive normals cancel out.
+__device__ __forceinline__ bool getVotedNormal(const PatchVote& vote, contactPairs_t nPrims, float3& votedNormal) {
+    constexpr double PATCH_VOTE_CANCEL_REL_TOL = 1e-12;
+    constexpr double PATCH_VOTE_DBL_EPS = 2.220446049250313e-16;
+    const double len = length(vote.weightedNormal);
+    const double cancelTol =
+        (PATCH_VOTE_CANCEL_REL_TOL + 4.0 * PATCH_VOTE_DBL_EPS * static_cast<double>(nPrims)) * vote.weightMag;
+    const bool hasVotedNormal = (len > cancelTol);
+    votedNormal = make_float3(0.0f, 0.0f, 0.0f);
+    if (hasVotedNormal) {
+        votedNormal = to_float3(vote.weightedNormal * (1.0 / len));
+    }
+    return hasVotedNormal;
+}
+
+// Pass 2 over the same primitives as pass 1: project primitive quantities onto the voted normal and accumulate patch
+// totals. Without a voted normal all totals are zero. Primitive weights are written only if primitiveWeightsOut is set.
+__device__ __forceinline__ PatchTotals projectPrimitives(const DEMDataDT* granData,
+                                                         contactPairs_t first,
+                                                         contactPairs_t end,
+                                                         contactPairs_t stride,
+                                                         bool hasVotedNormal,
+                                                         float3 votedNormal,
+                                                         contactPairs_t startOffsetPrimitive,
+                                                         double* primitiveWeightsOut) {
+    // Local copies keep the weight writes below from forcing a reload of these pointers for every primitive.
+    const float3* primNormals = granData->contactForcesA;
+    const float3* primContactPoints = granData->contactForcesB;
+    const float3* primPenetrations = granData->contactPointGeometryA;
+    const float3* primAreas = granData->contactPointGeometryB;
+
+    PatchTotals totals = {0.0, 0.0, 0.0, make_double3(0.0, 0.0, 0.0)};
+    if (hasVotedNormal) {
+        for (contactPairs_t id = first; id < end; id += stride) {
+            const double area = float3StorageToDouble(primAreas[id]);
+            double pen = float3StorageToDouble(primPenetrations[id]);
+            if (pen <= 0.0) {
+                pen = 0.0;
+            }
+            const float3 normal = primNormals[id];
+            const double3 cp = to_double3(primContactPoints[id]);
+            const float dp = dot(normal, votedNormal);
+
+            double projArea = area * static_cast<double>(dp);
+            double projPen = pen * static_cast<double>(dp);
+            if (projArea <= 0.0) {
+                projArea = 0.0;
+            }
+            if (projPen <= 0.0) {
+                projPen = 0.0;
+            }
+            const double w = projArea * projPen;
+
+            if (primitiveWeightsOut != nullptr) {
+                primitiveWeightsOut[id - startOffsetPrimitive] = w;
+            }
+
+            totals.area += projArea;
+            if (projPen > totals.maxPen) {
+                totals.maxPen = projPen;
+            }
+            totals.weight += w;
+            totals.weightedCP += cp * w;
+        }
+    } else if (primitiveWeightsOut != nullptr) {
+        for (contactPairs_t id = first; id < end; id += stride) {
+            primitiveWeightsOut[id - startOffsetPrimitive] = 0.0;
+        }
+    }
+    return totals;
+}
+
+// Write a patch's final quantities: its totals if it has projected area, otherwise its zero-area fallback primitive.
+__device__ __forceinline__ void writePatchResult(const DEMDataDT* granData,
+                                                 contactPairs_t localPatchIdx,
+                                                 const PatchVote& vote,
+                                                 const PatchTotals& totals,
+                                                 float3 votedNormal,
+                                                 double* finalAreas,
+                                                 float3* finalNormals,
+                                                 double* finalPenetrations,
+                                                 double3* finalContactPoints,
+                                                 double* patchWeightsOut) {
+    if (patchWeightsOut != nullptr) {
+        patchWeightsOut[localPatchIdx] = totals.weight;
+    }
+
+    if (totals.area > 0.0) {
+        finalAreas[localPatchIdx] = totals.area;
+        finalNormals[localPatchIdx] = votedNormal;
+        finalPenetrations[localPatchIdx] = totals.maxPen;
+        if (totals.weight > 0.0) {
+            finalContactPoints[localPatchIdx] = totals.weightedCP * (1.0 / totals.weight);
+        } else {
+            finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
+        }
+    } else {
+        finalAreas[localPatchIdx] = 0.0;
+        finalNormals[localPatchIdx] = granData->contactForcesA[vote.bestIdx];
+        finalPenetrations[localPatchIdx] = (vote.bestPen < 0.0) ? vote.bestPen : -DEME_HUGE_FLOAT;
+        finalContactPoints[localPatchIdx] = to_double3(granData->contactForcesB[vote.bestIdx]);
+    }
+}
+
+// One thread per patch, for patches with few primitives.
 __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
                                                   const contactPairs_t* patchPrimOffsets,
                                                   contactPairs_t startOffsetPrimitive,
@@ -242,130 +386,51 @@ __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
     const contactPairs_t beg = patchPrimOffsets[patchIdx];
     const contactPairs_t end = patchPrimOffsets[patchIdx + 1];
 
-    if (beg >= end) {
-        finalAreas[localPatchIdx] = 0.0;
-        finalNormals[localPatchIdx] = make_float3(0.0f, 0.0f, 0.0f);
-        finalPenetrations[localPatchIdx] = -DEME_HUGE_FLOAT;
-        finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
-        if (patchWeightsOut != nullptr) {
-            patchWeightsOut[localPatchIdx] = 0.0;
-        }
-        return;
+    const PatchVote vote = votePrimitives(granData, beg, end, 1);
+    float3 votedNormal;
+    const bool hasVotedNormal = getVotedNormal(vote, end - beg, votedNormal);
+    const PatchTotals totals = projectPrimitives(granData, beg, end, 1, hasVotedNormal, votedNormal,
+                                                 startOffsetPrimitive, primitiveWeightsOut);
+    writePatchResult(granData, localPatchIdx, vote, totals, votedNormal, finalAreas, finalNormals, finalPenetrations,
+                     finalContactPoints, patchWeightsOut);
+}
+
+// Combine two partial results of the same patch.
+__device__ __forceinline__ void mergeInto(PatchVote& into, const PatchVote& from) {
+    into.weightedNormal += from.weightedNormal;
+    into.weightMag += from.weightMag;
+    if (from.bestIdx != NO_PRIMITIVE && isBetterMaxNegative(from.bestPen, from.bestIdx, into.bestPen, into.bestIdx)) {
+        into.bestPen = from.bestPen;
+        into.bestIdx = from.bestIdx;
     }
-
-    // Pass 1: accumulate area-weighted normals in double3 together with total weight magnitude
-    // so near-cancellation detection is scale-relative and invariant to reduction order.
-    double3 votedSum = make_double3(0.0, 0.0, 0.0);
-    double votedWeightMag = 0.0;
-    bool hasBest = false;
-    double bestPen = 0.0;
-    contactPairs_t bestIdx = beg;
-
-    for (contactPairs_t id = beg; id < end; ++id) {
-        const float3 normal = granData->contactForcesA[id];
-        const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
-        const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
-
-        const double3 wn = make_double3(static_cast<double>(normal.x) * area, static_cast<double>(normal.y) * area,
-                                        static_cast<double>(normal.z) * area);
-        votedSum.x += wn.x;
-        votedSum.y += wn.y;
-        votedSum.z += wn.z;
-        votedWeightMag += sqrt(wn.x * wn.x + wn.y * wn.y + wn.z * wn.z);
-
-        if (isBetterMaxNegative(pen, id, hasBest, bestPen, bestIdx)) {
-            hasBest = true;
-            bestPen = pen;
-            bestIdx = id;
-        }
+}
+__device__ __forceinline__ void mergeInto(PatchTotals& into, const PatchTotals& from) {
+    into.area += from.area;
+    if (from.maxPen > into.maxPen) {
+        into.maxPen = from.maxPen;
     }
+    into.weight += from.weight;
+    into.weightedCP += from.weightedCP;
+}
 
-    constexpr double PATCH_VOTE_CANCEL_REL_TOL = 1e-12;
-    constexpr double PATCH_VOTE_DBL_EPS = 2.220446049250313e-16;
-    const double len = sqrt(votedSum.x * votedSum.x + votedSum.y * votedSum.y + votedSum.z * votedSum.z);
-    const double cancelTol =
-        (PATCH_VOTE_CANCEL_REL_TOL + 4.0 * PATCH_VOTE_DBL_EPS * static_cast<double>(end - beg)) * votedWeightMag;
-    const bool hasVotedNormal = (len > cancelTol);
-    float3 vn = make_float3(0.0f, 0.0f, 0.0f);
-    if (hasVotedNormal) {
-        const double invLen = 1.0 / len;
-        vn = make_float3(static_cast<float>(votedSum.x * invLen), static_cast<float>(votedSum.y * invLen),
-                         static_cast<float>(votedSum.z * invLen));
-    }
-
-    // Pass 2: project primitive quantities onto the voted normal and accumulate patch totals.
-    double totalArea = 0.0;
-    double maxProjPen = 0.0;
-    double totalWeight = 0.0;
-    double3 weightedCP = make_double3(0.0, 0.0, 0.0);
-
-    if (hasVotedNormal) {
-        for (contactPairs_t id = beg; id < end; ++id) {
-            const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
-            double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
-            if (pen <= 0.0) {
-                pen = 0.0;
-            }
-            const float3 normal = granData->contactForcesA[id];
-            const double3 cp = to_double3(granData->contactForcesB[id]);
-            const float dp = dot(normal, vn);
-
-            double projArea = area * static_cast<double>(dp);
-            double projPen = pen * static_cast<double>(dp);
-            if (projArea <= 0.0) {
-                projArea = 0.0;
-            }
-            if (projPen <= 0.0) {
-                projPen = 0.0;
-            }
-            const double w = projArea * projPen;
-
-            if (primitiveWeightsOut != nullptr) {
-                primitiveWeightsOut[id - startOffsetPrimitive] = w;
-            }
-
-            totalArea += projArea;
-            if (projPen > maxProjPen) {
-                maxProjPen = projPen;
-            }
-            totalWeight += w;
-            weightedCP.x += cp.x * w;
-            weightedCP.y += cp.y * w;
-            weightedCP.z += cp.z * w;
+// Tree-reduce the per-thread partial results in shared memory into element 0. All threads of the block must call this.
+template <unsigned int BLOCK_THREADS, typename T>
+__device__ __forceinline__ void reduceAcrossBlock(T* s_partial, unsigned int tid) {
+    __syncthreads();
+    for (unsigned int stride = BLOCK_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            mergeInto(s_partial[tid], s_partial[tid + stride]);
         }
-    } else if (primitiveWeightsOut != nullptr) {
-        for (contactPairs_t id = beg; id < end; ++id) {
-            primitiveWeightsOut[id - startOffsetPrimitive] = 0.0;
-        }
-    }
-
-    if (patchWeightsOut != nullptr) {
-        patchWeightsOut[localPatchIdx] = totalWeight;
-    }
-
-    if (totalArea > 0.0) {
-        finalAreas[localPatchIdx] = totalArea;
-        finalNormals[localPatchIdx] = vn;
-        finalPenetrations[localPatchIdx] = maxProjPen;
-        if (totalWeight > 0.0) {
-            finalContactPoints[localPatchIdx] = weightedCP * (1.0 / totalWeight);
-        } else {
-            finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
-        }
-    } else {
-        finalAreas[localPatchIdx] = 0.0;
-        finalNormals[localPatchIdx] = granData->contactForcesA[bestIdx];
-        finalPenetrations[localPatchIdx] = (bestPen < 0.0) ? bestPen : -DEME_HUGE_FLOAT;
-        finalContactPoints[localPatchIdx] = to_double3(granData->contactForcesB[bestIdx]);
+        __syncthreads();
     }
 }
 
+// One block per patch, for patches with many primitives: each thread takes every BLOCK_THREADS-th primitive.
 template <unsigned int BLOCK_THREADS>
 __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
                                                  const contactPairs_t* patchPrimOffsets,
                                                  contactPairs_t startOffsetPrimitive,
                                                  contactPairs_t startOffsetPatch,
-                                                 contactPairs_t countPatch,
                                                  double* finalAreas,
                                                  float3* finalNormals,
                                                  double* finalPenetrations,
@@ -373,203 +438,26 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
                                                  double* primitiveWeightsOut,
                                                  double* patchWeightsOut) {
     const contactPairs_t localPatchIdx = blockIdx.x;
-    if (localPatchIdx >= countPatch) {
-        return;
-    }
-
     const unsigned int tid = threadIdx.x;
     const contactPairs_t patchIdx = startOffsetPatch + localPatchIdx;
     const contactPairs_t beg = patchPrimOffsets[patchIdx];
     const contactPairs_t end = patchPrimOffsets[patchIdx + 1];
 
-    if (beg >= end) {
-        if (tid == 0) {
-            finalAreas[localPatchIdx] = 0.0;
-            finalNormals[localPatchIdx] = make_float3(0.0f, 0.0f, 0.0f);
-            finalPenetrations[localPatchIdx] = -DEME_HUGE_FLOAT;
-            finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
-            if (patchWeightsOut != nullptr) {
-                patchWeightsOut[localPatchIdx] = 0.0;
-            }
-        }
-        return;
-    }
+    __shared__ PatchVote s_vote[BLOCK_THREADS];
+    __shared__ PatchTotals s_totals[BLOCK_THREADS];
 
-    __shared__ double s_votedX[BLOCK_THREADS];
-    __shared__ double s_votedY[BLOCK_THREADS];
-    __shared__ double s_votedZ[BLOCK_THREADS];
-    __shared__ double s_votedMag[BLOCK_THREADS];
-    __shared__ double s_bestPen[BLOCK_THREADS];
-    __shared__ contactPairs_t s_bestIdx[BLOCK_THREADS];
-    __shared__ unsigned char s_hasBest[BLOCK_THREADS];
+    s_vote[tid] = votePrimitives(granData, beg + tid, end, BLOCK_THREADS);
+    reduceAcrossBlock<BLOCK_THREADS>(s_vote, tid);
 
-    __shared__ double s_area[BLOCK_THREADS];
-    __shared__ double s_maxPen[BLOCK_THREADS];
-    __shared__ double s_weight[BLOCK_THREADS];
-    __shared__ double s_cpX[BLOCK_THREADS];
-    __shared__ double s_cpY[BLOCK_THREADS];
-    __shared__ double s_cpZ[BLOCK_THREADS];
-
-    // Pass 1: per-thread stride over [beg, end) for double3 voted normal, weight magnitude, and fallback candidate.
-    double3 votedSum = make_double3(0.0, 0.0, 0.0);
-    double votedWeightMag = 0.0;
-    bool hasBest = false;
-    double bestPen = 0.0;
-    contactPairs_t bestIdx = beg;
-
-    for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
-        const float3 normal = granData->contactForcesA[id];
-        const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
-        const double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
-
-        const double3 wn = make_double3(static_cast<double>(normal.x) * area, static_cast<double>(normal.y) * area,
-                                        static_cast<double>(normal.z) * area);
-        votedSum.x += wn.x;
-        votedSum.y += wn.y;
-        votedSum.z += wn.z;
-        votedWeightMag += sqrt(wn.x * wn.x + wn.y * wn.y + wn.z * wn.z);
-
-        if (isBetterMaxNegative(pen, id, hasBest, bestPen, bestIdx)) {
-            hasBest = true;
-            bestPen = pen;
-            bestIdx = id;
-        }
-    }
-
-    s_votedX[tid] = votedSum.x;
-    s_votedY[tid] = votedSum.y;
-    s_votedZ[tid] = votedSum.z;
-    s_votedMag[tid] = votedWeightMag;
-    s_bestPen[tid] = bestPen;
-    s_bestIdx[tid] = bestIdx;
-    s_hasBest[tid] = hasBest ? 1 : 0;
-    __syncthreads();
-
-    for (unsigned int stride = BLOCK_THREADS / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_votedX[tid] += s_votedX[tid + stride];
-            s_votedY[tid] += s_votedY[tid + stride];
-            s_votedZ[tid] += s_votedZ[tid + stride];
-            s_votedMag[tid] += s_votedMag[tid + stride];
-            if (s_hasBest[tid + stride] &&
-                isBetterMaxNegative(s_bestPen[tid + stride], s_bestIdx[tid + stride], s_hasBest[tid] != 0,
-                                    s_bestPen[tid], s_bestIdx[tid])) {
-                s_hasBest[tid] = 1;
-                s_bestPen[tid] = s_bestPen[tid + stride];
-                s_bestIdx[tid] = s_bestIdx[tid + stride];
-            }
-        }
-        __syncthreads();
-    }
-
-    constexpr double PATCH_VOTE_CANCEL_REL_TOL = 1e-12;
-    constexpr double PATCH_VOTE_DBL_EPS = 2.220446049250313e-16;
-    const double3 blockVotedSum = make_double3(s_votedX[0], s_votedY[0], s_votedZ[0]);
-    const double blockVotedMag = s_votedMag[0];
-    const double len =
-        sqrt(blockVotedSum.x * blockVotedSum.x + blockVotedSum.y * blockVotedSum.y + blockVotedSum.z * blockVotedSum.z);
-    const double cancelTol =
-        (PATCH_VOTE_CANCEL_REL_TOL + 4.0 * PATCH_VOTE_DBL_EPS * static_cast<double>(end - beg)) * blockVotedMag;
-    const bool hasVotedNormal = (len > cancelTol);
-    float3 vn = make_float3(0.0f, 0.0f, 0.0f);
-    if (hasVotedNormal) {
-        const double invLen = 1.0 / len;
-        vn = make_float3(static_cast<float>(blockVotedSum.x * invLen), static_cast<float>(blockVotedSum.y * invLen),
-                         static_cast<float>(blockVotedSum.z * invLen));
-    }
-
-    // Pass 2: project primitive quantities onto the voted normal and reduce across the block.
-    double totalArea = 0.0;
-    double maxProjPen = 0.0;
-    double totalWeight = 0.0;
-    double3 weightedCP = make_double3(0.0, 0.0, 0.0);
-
-    if (hasVotedNormal) {
-        for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
-            const double area = float3StorageToDouble(granData->contactPointGeometryB[id]);
-            double pen = float3StorageToDouble(granData->contactPointGeometryA[id]);
-            if (pen <= 0.0) {
-                pen = 0.0;
-            }
-            const float3 normal = granData->contactForcesA[id];
-            const double3 cp = to_double3(granData->contactForcesB[id]);
-            const float dp = dot(normal, vn);
-
-            double projArea = area * static_cast<double>(dp);
-            double projPen = pen * static_cast<double>(dp);
-            if (projArea <= 0.0) {
-                projArea = 0.0;
-            }
-            if (projPen <= 0.0) {
-                projPen = 0.0;
-            }
-            const double w = projArea * projPen;
-
-            if (primitiveWeightsOut != nullptr) {
-                primitiveWeightsOut[id - startOffsetPrimitive] = w;
-            }
-
-            totalArea += projArea;
-            if (projPen > maxProjPen) {
-                maxProjPen = projPen;
-            }
-            totalWeight += w;
-            weightedCP.x += cp.x * w;
-            weightedCP.y += cp.y * w;
-            weightedCP.z += cp.z * w;
-        }
-    } else if (primitiveWeightsOut != nullptr) {
-        for (contactPairs_t id = beg + tid; id < end; id += BLOCK_THREADS) {
-            primitiveWeightsOut[id - startOffsetPrimitive] = 0.0;
-        }
-    }
-
-    s_area[tid] = totalArea;
-    s_maxPen[tid] = maxProjPen;
-    s_weight[tid] = totalWeight;
-    s_cpX[tid] = weightedCP.x;
-    s_cpY[tid] = weightedCP.y;
-    s_cpZ[tid] = weightedCP.z;
-    __syncthreads();
-
-    for (unsigned int stride = BLOCK_THREADS / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_area[tid] += s_area[tid + stride];
-            if (s_maxPen[tid + stride] > s_maxPen[tid]) {
-                s_maxPen[tid] = s_maxPen[tid + stride];
-            }
-            s_weight[tid] += s_weight[tid + stride];
-            s_cpX[tid] += s_cpX[tid + stride];
-            s_cpY[tid] += s_cpY[tid + stride];
-            s_cpZ[tid] += s_cpZ[tid + stride];
-        }
-        __syncthreads();
-    }
+    float3 votedNormal;
+    const bool hasVotedNormal = getVotedNormal(s_vote[0], end - beg, votedNormal);
+    s_totals[tid] = projectPrimitives(granData, beg + tid, end, BLOCK_THREADS, hasVotedNormal, votedNormal,
+                                      startOffsetPrimitive, primitiveWeightsOut);
+    reduceAcrossBlock<BLOCK_THREADS>(s_totals, tid);
 
     if (tid == 0) {
-        const double finalArea = s_area[0];
-        const double finalWeight = s_weight[0];
-        if (patchWeightsOut != nullptr) {
-            patchWeightsOut[localPatchIdx] = finalWeight;
-        }
-        if (finalArea > 0.0) {
-            finalAreas[localPatchIdx] = finalArea;
-            finalNormals[localPatchIdx] = vn;
-            finalPenetrations[localPatchIdx] = s_maxPen[0];
-            if (finalWeight > 0.0) {
-                finalContactPoints[localPatchIdx] =
-                    make_double3(s_cpX[0], s_cpY[0], s_cpZ[0]) * (1.0 / finalWeight);
-            } else {
-                finalContactPoints[localPatchIdx] = make_double3(0.0, 0.0, 0.0);
-            }
-        } else {
-            const contactPairs_t winnerIdx = s_bestIdx[0];
-            const double winnerPen = s_bestPen[0];
-            finalAreas[localPatchIdx] = 0.0;
-            finalNormals[localPatchIdx] = granData->contactForcesA[winnerIdx];
-            finalPenetrations[localPatchIdx] = (winnerPen < 0.0) ? winnerPen : -DEME_HUGE_FLOAT;
-            finalContactPoints[localPatchIdx] = to_double3(granData->contactForcesB[winnerIdx]);
-        }
+        writePatchResult(granData, localPatchIdx, s_vote[0], s_totals[0], votedNormal, finalAreas, finalNormals,
+                         finalPenetrations, finalContactPoints, patchWeightsOut);
     }
 }
 
@@ -599,7 +487,7 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
     } else {
         constexpr unsigned int BLOCK_THREADS = 128;
         aggregatePatchContactsBlock_impl<BLOCK_THREADS><<<countPatch, BLOCK_THREADS, 0, this_stream>>>(
-            granData, patchPrimOffsets, startOffsetPrimitive, startOffsetPatch, countPatch, finalAreas, finalNormals,
+            granData, patchPrimOffsets, startOffsetPrimitive, startOffsetPatch, finalAreas, finalNormals,
             finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
     }
     DEME_GPU_DEBUG_SYNC(this_stream);

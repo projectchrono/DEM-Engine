@@ -657,7 +657,7 @@ void DEMDynamicThread::allocateGPUArrays(size_t nOwnerBodies,
     DEME_DUAL_ARRAY_RESIZE(existingContactTypes, NUM_SUPPORTED_CONTACT_TYPES + 1, NOT_A_CONTACT);
     DEME_DUAL_ARRAY_RESIZE(typeStartOffsetsPrimitive, NUM_SUPPORTED_CONTACT_TYPES + 1, 0);
     DEME_DUAL_ARRAY_RESIZE(typeStartOffsetsPatch, NUM_SUPPORTED_CONTACT_TYPES + 1, 0);
-    DEME_DUAL_ARRAY_RESIZE(patchMaxPrimsByMeshType, 3, 0);
+    DEME_DUAL_ARRAY_RESIZE(patchMaxPrimsByMeshType, NUM_MESH_CONTACT_TYPES, 0);
 
     // You know what, let's not init dT's buffers, since kT will change it when needed anyway. Besides, changing it here
     // will cause problems in the case of a re-init-ed simulation with more clumps added to system, since we may
@@ -3018,8 +3018,8 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
     const ContactTypeMap<std::vector<std::pair<std::shared_ptr<JitHelper::CachedProgram>, std::string>>>&
         typeKernelMap) {
     // Aggregate this type completely before overwriting primitive scratch with patch-level outputs.
-    if (contact_type == SPHERE_TRIANGLE_CONTACT || contact_type == TRIANGLE_TRIANGLE_CONTACT ||
-        contact_type == TRIANGLE_ANALYTICAL_CONTACT) {
+    const int meshSlot = meshContactSlot(contact_type);
+    if (meshSlot >= 0) {
         const auto& start_count_primitive = typeStartCountPrimitiveMap.at(contact_type);
         const auto& start_count_patch = typeStartCountPatchMap.at(contact_type);
         contactPairs_t startOffsetPrimitive = start_count_primitive.first;
@@ -3029,7 +3029,6 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
 
         // Vote for the contact direction and aggregate patch-level quantities in a single fused CSR kernel.
         if (countPrimitive > 0 && countPatch > 0) {
-            contactPairs_t* keys = granData->geomToPatchMap + startOffsetPrimitive;
             const bool needPVWeights = (triPVTrackingEnabled && triPVNumTrackedTriangles > 0);
 
             double* finalAreas =
@@ -3052,9 +3051,6 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
                     (double*)solverScratchSpace.allocateTempVector("totalWeights", countPatch * sizeof(double));
             }
 
-            const int meshSlot = (contact_type == SPHERE_TRIANGLE_CONTACT)
-                                     ? 0
-                                     : (contact_type == TRIANGLE_TRIANGLE_CONTACT ? 1 : 2);
             const contactPairs_t maxPrimsPerPatch = patchMaxPrimsByMeshType[meshSlot];
             aggregatePatchContactsFused(&granData, patchPrimOffsets.data(), startOffsetPrimitive, startOffsetPatch,
                                         countPatch, maxPrimsPerPatch, finalAreas, finalNormals,
@@ -3097,6 +3093,7 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
             // granData->contactForcesA contains patch-level forces, while primitiveWeights/totalWeights still
             // describe how each primitive contributed to its patch contact.
             if (needPVWeights) {
+                const contactPairs_t* keys = granData->geomToPatchMap + startOffsetPrimitive;
                 float2* patchNormalForce =
                     (float2*)solverScratchSpace.allocateTempVector("patchNormalForce", countPatch * sizeof(float2));
                 float* patchSlipSpeed =
@@ -3109,15 +3106,11 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
                                                       triPVAccumP.device(), triPVAccumPV.device(), streamInfo.stream);
                 solverScratchSpace.finishUsingTempVector("patchNormalForce");
                 solverScratchSpace.finishUsingTempVector("patchSlipSpeed");
+                solverScratchSpace.finishUsingTempVector("totalWeights");
+                solverScratchSpace.finishUsingTempVector("primitiveWeights");
             }
 
             // Final clean up
-            if (totalWeights != nullptr) {
-                solverScratchSpace.finishUsingTempVector("totalWeights");
-            }
-            if (primitiveWeights != nullptr) {
-                solverScratchSpace.finishUsingTempVector("primitiveWeights");
-            }
             solverScratchSpace.finishUsingTempVector("finalAreas");
             solverScratchSpace.finishUsingTempVector("finalNormals");
             // Note: finalPenetrations is now a permanent array, not freed here
@@ -3379,9 +3372,7 @@ inline void DEMDynamicThread::unpack_impl() {
     bool hasMeshContacts = false;
     if (simParams->nTriGM > 0 && nPrim > 0 && nPatch > 0) {
         for (size_t i = 0; i < m_numExistingTypes; ++i) {
-            const contact_t ct = existingContactTypes[i];
-            if (ct == SPHERE_TRIANGLE_CONTACT || ct == TRIANGLE_TRIANGLE_CONTACT ||
-                ct == TRIANGLE_ANALYTICAL_CONTACT) {
+            if (meshContactSlot(existingContactTypes[i]) >= 0) {
                 hasMeshContacts = true;
                 break;
             }
@@ -3393,11 +3384,6 @@ inline void DEMDynamicThread::unpack_impl() {
         computeMaxPrimsPerPatchByType(patchPrimOffsets.data(), granData->contactTypePatch, nPatch,
                                       patchMaxPrimsByMeshType.device(), streamInfo.stream);
         patchMaxPrimsByMeshType.toHostAsync(streamInfo.stream);
-    } else {
-        // Host-only reset: avoids synchronous H2D transfers when no mesh contacts are active.
-        patchMaxPrimsByMeshType[0] = 0;
-        patchMaxPrimsByMeshType[1] = 0;
-        patchMaxPrimsByMeshType[2] = 0;
     }
 
     typeStartOffsetsPatch.toHost();

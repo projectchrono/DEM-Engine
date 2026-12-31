@@ -11,7 +11,7 @@
 //       * exact cancellation counterexamples (+Z,+Z,-Z,-Z with 1e-4,2e-4,1e-4,2e-4;
 //         4x +Z followed by 4x -Z with area 1e-4)
 //       * near-cancellation with genuine small nonzero resultant
-//       * invariance under neighboring patch fan-out switching 64 <-> 65
+//       * invariance under neighboring patch fan-out crossing the block-kernel threshold
 //       * tilted/opposed normals, zero-weight (0,0,0) CP, separated negative
 //         penetration, SAT-rejected -DEME_HUGE_FLOAT, PV weights, 10k-patch random
 //   - Comparator and NaN-poisoning planted counterexamples
@@ -45,10 +45,12 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace deme;
@@ -167,6 +169,24 @@ void configureSyncSolver(DEMSolver& solver, float dt, float domain = 2.0f) {
     solver.SetErrorOutAvgContacts(10000);
 }
 
+// Add a cube mesh of edge length `side`, split into convex patches. The caller sets mass properties, pose and family.
+std::shared_ptr<DEMMesh> addCube(DEMSolver& solver, const std::shared_ptr<DEMMaterial>& mat, float side) {
+    auto cube = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat);
+    cube->Scale(side);
+    cube->SplitIntoConvexPatches(15.0f);
+    return cube;
+}
+
+// Load the {grain, wall} materials of the isolated sliding scenes, whose checks expect the 0.25 pair friction set here.
+std::pair<std::shared_ptr<DEMMaterial>, std::shared_ptr<DEMMaterial>> loadGrainAndWallMaterials(DEMSolver& solver) {
+    auto mat_grain = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.35f}, {"mu", 0.45f}, {"Crr", 0.0f}});
+    auto mat_wall = solver.LoadMaterial({{"E", 1e8f}, {"nu", 0.3f}, {"CoR", 0.35f}, {"mu", 0.25f}, {"Crr", 0.0f}});
+    solver.SetMaterialPropertyPair("mu", mat_grain, mat_wall, 0.25f);
+    solver.SetMaterialPropertyPair("CoR", mat_grain, mat_wall, 0.35f);
+    solver.SetMaterialPropertyPair("Crr", mat_grain, mat_wall, 0.0f);
+    return {mat_grain, mat_wall};
+}
+
 using MetricMap = std::map<std::string, double>;
 
 // Case 1: Mesh-mesh face-face sliding + tilted corner-face drop + stacked dynamic cubes on a subdivided plate.
@@ -199,18 +219,14 @@ void runMeshMeshDynamics(const std::filesystem::path& tmp_dir, bool collect_in_p
     plate->SetMass(10.f);
     plate->SetMOI(make_float3(10.f, 10.f, 10.f));
 
-    auto cube_a = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat_cube);
-    cube_a->Scale(side);
-    cube_a->SplitIntoConvexPatches(15.0f);
+    auto cube_a = addCube(solver, mat_cube, side);
     cube_a->SetMass(mass);
     cube_a->SetMOI(make_float3(moi, moi, moi));
     cube_a->SetInitPos(make_float3(-0.15f, 0.f, 0.5f * side - 2e-4f));
     cube_a->SetFamily(1);
     auto tr_a = solver.Track(cube_a);
 
-    auto cube_b = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat_cube);
-    cube_b->Scale(side);
-    cube_b->SplitIntoConvexPatches(15.0f);
+    auto cube_b = addCube(solver, mat_cube, side);
     cube_b->SetMass(mass);
     cube_b->SetMOI(make_float3(moi, moi, moi));
     cube_b->SetInitPos(make_float3(0.15f, 0.f, 0.5f * side + 0.015f));
@@ -221,9 +237,7 @@ void runMeshMeshDynamics(const std::filesystem::path& tmp_dir, bool collect_in_p
     cube_b->SetFamily(2);
     auto tr_b = solver.Track(cube_b);
 
-    auto cube_c = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat_cube);
-    cube_c->Scale(side);
-    cube_c->SplitIntoConvexPatches(15.0f);
+    auto cube_c = addCube(solver, mat_cube, side);
     cube_c->SetMass(mass);
     cube_c->SetMOI(make_float3(moi, moi, moi));
     cube_c->SetInitPos(make_float3(-0.15f, 0.f, 1.5f * side + 0.002f));
@@ -292,15 +306,11 @@ void runMeshMeshZeroAreaFallback(MetricMap& metrics) {
     )");
 
     auto mat = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.5f}, {"mu", 0.3f}, {"Crr", 0.f}});
-    auto c0 = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat);
-    c0->Scale(0.2f);
-    c0->SplitIntoConvexPatches(15.0f);
+    auto c0 = addCube(solver, mat, 0.2f);
     c0->SetInitPos(make_float3(0.f, 0.f, 0.f));
     c0->SetFamily(1);
 
-    auto c1 = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat);
-    c1->Scale(0.2f);
-    c1->SplitIntoConvexPatches(15.0f);
+    auto c1 = addCube(solver, mat, 0.2f);
     c1->SetInitPos(make_float3(0.f, 0.f, 0.205f));
     c1->SetFamily(1);
 
@@ -342,11 +352,7 @@ void runClumpMeshSliding(const std::filesystem::path& tmp_dir,
     solver.SetFamilyFixed(10);
     solver.SetContactOutputContent({"OWNER", "FORCE", "CNT_TYPE"});
 
-    auto mat_grain = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.35f}, {"mu", 0.45f}, {"Crr", 0.0f}});
-    auto mat_wall = solver.LoadMaterial({{"E", 1e8f}, {"nu", 0.3f}, {"CoR", 0.35f}, {"mu", 0.25f}, {"Crr", 0.0f}});
-    solver.SetMaterialPropertyPair("mu", mat_grain, mat_wall, 0.25f);
-    solver.SetMaterialPropertyPair("CoR", mat_grain, mat_wall, 0.35f);
-    solver.SetMaterialPropertyPair("Crr", mat_grain, mat_wall, 0.0f);
+    const auto [mat_grain, mat_wall] = loadGrainAndWallMaterials(solver);
 
     auto plate = solver.AddWavefrontMeshObject(plate_path.string(), mat_wall);
     plate->SplitIntoConvexPatches(15.0f);
@@ -426,19 +432,13 @@ void runMeshAnalyticalSliding(MetricMap& metrics) {
     solver.SetFamilyFixed(10);
     solver.SetContactOutputContent({"OWNER", "FORCE", "CNT_TYPE"});
 
-    auto mat_grain = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.35f}, {"mu", 0.45f}, {"Crr", 0.0f}});
-    auto mat_wall = solver.LoadMaterial({{"E", 1e8f}, {"nu", 0.3f}, {"CoR", 0.35f}, {"mu", 0.25f}, {"Crr", 0.0f}});
-    solver.SetMaterialPropertyPair("mu", mat_grain, mat_wall, 0.25f);
-    solver.SetMaterialPropertyPair("CoR", mat_grain, mat_wall, 0.35f);
-    solver.SetMaterialPropertyPair("Crr", mat_grain, mat_wall, 0.0f);
+    const auto [mat_grain, mat_wall] = loadGrainAndWallMaterials(solver);
 
     auto plane = solver.AddBCPlane(make_float3(0.f, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), mat_wall);
     plane->SetFamily(10);
 
     constexpr float cube_mass = 0.16f;
-    auto anal_cube = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat_grain);
-    anal_cube->Scale(0.04f);
-    anal_cube->SplitIntoConvexPatches(15.0f);
+    auto anal_cube = addCube(solver, mat_grain, 0.04f);
     anal_cube->SetMass(cube_mass);
     anal_cube->SetMOI(make_float3(4.2e-5f, 4.2e-5f, 4.2e-5f));
     anal_cube->SetInitPos(make_float3(-0.08f, 0.f, 0.02f));
@@ -528,9 +528,7 @@ void runContactLifecycleAndNoMesh(const std::filesystem::path& tmp_dir) {
         constexpr float side = 0.06f;
         const float mass = 2500.f * side * side * side;
         const float moi = mass * side * side / 6.f;
-        auto cube = solver.AddWavefrontMeshObject((GET_DATA_PATH() / "mesh/cube.obj").string(), mat);
-        cube->Scale(side);
-        cube->SplitIntoConvexPatches(15.0f);
+        auto cube = addCube(solver, mat, side);
         cube->SetMass(mass);
         cube->SetMOI(make_float3(moi, moi, moi));
         cube->SetInitPos(make_float3(0.f, 0.f, 0.5f * side - 2e-4f));
@@ -613,6 +611,7 @@ KernelPatchOutput computeCpuReference(const std::vector<KernelPrimInput>& prims,
                                       contactPairs_t countPatch,
                                       contactPairs_t* outMaxFan = nullptr) {
     const contactPairs_t countPrim = static_cast<contactPairs_t>(prims.size()) - startPrim;
+    // All outputs start at zero. Cases that must yield exact zeros leave them untouched.
     KernelPatchOutput ref;
     ref.area.assign(countPatch, 0.0);
     ref.normal.assign(countPatch, make_float3(0.f, 0.f, 0.f));
@@ -701,12 +700,8 @@ KernelPatchOutput computeCpuReference(const std::vector<KernelPrimInput>& prims,
             if (totalW > 0.0) {
                 ref.cp[lp] = make_double3(wCP.x * (1.0 / totalW), wCP.y * (1.0 / totalW), wCP.z * (1.0 / totalW));
                 ref.cpScale[lp] = maxCpMag;
-            } else {
-                ref.cp[lp] = make_double3(0.0, 0.0, 0.0);
-                ref.cpScale[lp] = 0.0;
             }
         } else {
-            ref.area[lp] = 0.0;
             ref.normal[lp] = prims[bestIdx].normal;
             ref.pen[lp] = (bestPen < 0.0) ? bestPen : -static_cast<double>(DEME_HUGE_FLOAT);
             ref.cp[lp] = make_double3(prims[bestIdx].cp.x, prims[bestIdx].cp.y, prims[bestIdx].cp.z);
@@ -746,16 +741,18 @@ void assertKernelOutputMatches(const KernelPatchOutput& got,
     }
 }
 
+// Launches the fused kernel directly on a handmade primitive list, stored the way dT lays out its primitive scratch.
 struct KernelTestFixture {
     cudaStream_t stream = nullptr;
     DualStruct<DEMDataDT> granData;
-    contactPairs_t *d_map = nullptr, *d_offsets = nullptr, *d_max3 = nullptr;
-    contact_t* d_patchTypes = nullptr;
-    float3 *d_fA = nullptr, *d_fB = nullptr, *d_gA = nullptr, *d_gB = nullptr, *d_outN = nullptr;
-    double *d_outA = nullptr, *d_outP = nullptr, *d_primW = nullptr, *d_patchW = nullptr;
-    double3* d_outCP = nullptr;
     contactPairs_t startPrim = 0, startPatch = 0, countPrim = 0, countPatch = 0, maxFan = 0;
+    DualArray<contactPairs_t> geomToPatchMap, offsets, maxPrims;
+    DualArray<contact_t> patchTypes;
+    DualArray<float3> fA, fB, gA, gB, outN;
+    DualArray<double> outA, outP, primW, patchW;
+    DualArray<double3> outCP;
 
+    // Offsets and maxima start from a nonzero fill, so a skipped write or reset cannot pass for a correct zero.
     KernelTestFixture(const std::vector<KernelPrimInput>& prims,
                       contactPairs_t sPrim,
                       contactPairs_t sPatch,
@@ -763,126 +760,92 @@ struct KernelTestFixture {
         : startPrim(sPrim),
           startPatch(sPatch),
           countPrim(static_cast<contactPairs_t>(prims.size()) - sPrim),
-          countPatch(cPatch) {
+          countPatch(cPatch),
+          geomToPatchMap(prims.size()),
+          offsets(sPatch + cPatch + 1, NULL_MAPPING_PARTNER),
+          maxPrims(NUM_MESH_CONTACT_TYPES, NULL_MAPPING_PARTNER),
+          patchTypes(sPatch + cPatch, SPHERE_SPHERE_CONTACT),
+          fA(prims.size()),
+          fB(prims.size()),
+          gA(prims.size()),
+          gB(prims.size()),
+          outN(cPatch),
+          outA(cPatch),
+          outP(cPatch),
+          primW(countPrim),
+          patchW(cPatch),
+          outCP(cPatch) {
         const contactPairs_t nPrimTotal = static_cast<contactPairs_t>(prims.size());
         const contactPairs_t nPatchTotal = sPatch + cPatch;
         DEME_GPU_CALL(cudaStreamCreate(&stream));
 
-        std::vector<contactPairs_t> h_map(nPrimTotal);
-        std::vector<contact_t> h_patchTypes(nPatchTotal, SPHERE_SPHERE_CONTACT);
         for (contactPairs_t p = sPatch; p < nPatchTotal; ++p) {
-            h_patchTypes[p] = TRIANGLE_TRIANGLE_CONTACT;
+            patchTypes[p] = TRIANGLE_TRIANGLE_CONTACT;
         }
-        std::vector<float3> h_fA(nPrimTotal), h_fB(nPrimTotal), h_gA(nPrimTotal), h_gB(nPrimTotal);
         for (contactPairs_t i = 0; i < nPrimTotal; ++i) {
-            h_map[i] = prims[i].patch;
-            h_fA[i] = prims[i].normal;
-            h_fB[i] = prims[i].cp;
-            h_gA[i] = hostDoubleToFloat3Storage(prims[i].pen);
-            h_gB[i] = hostDoubleToFloat3Storage(prims[i].area);
+            geomToPatchMap[i] = prims[i].patch;
+            fA[i] = prims[i].normal;
+            fB[i] = prims[i].cp;
+            gA[i] = hostDoubleToFloat3Storage(prims[i].pen);
+            gB[i] = hostDoubleToFloat3Storage(prims[i].area);
         }
+        geomToPatchMap.toDevice();
+        patchTypes.toDevice();
+        fA.toDevice();
+        fB.toDevice();
+        gA.toDevice();
+        gB.toDevice();
 
-        DEME_GPU_CALL(cudaMalloc(&d_map, nPrimTotal * sizeof(contactPairs_t)));
-        DEME_GPU_CALL(cudaMalloc(&d_patchTypes, nPatchTotal * sizeof(contact_t)));
-        DEME_GPU_CALL(cudaMalloc(&d_offsets, (nPatchTotal + 1) * sizeof(contactPairs_t)));
-        DEME_GPU_CALL(cudaMalloc(&d_max3, 3 * sizeof(contactPairs_t)));
-        DEME_GPU_CALL(cudaMalloc(&d_fA, nPrimTotal * sizeof(float3)));
-        DEME_GPU_CALL(cudaMalloc(&d_fB, nPrimTotal * sizeof(float3)));
-        DEME_GPU_CALL(cudaMalloc(&d_gA, nPrimTotal * sizeof(float3)));
-        DEME_GPU_CALL(cudaMalloc(&d_gB, nPrimTotal * sizeof(float3)));
-        DEME_GPU_CALL(cudaMalloc(&d_outA, countPatch * sizeof(double)));
-        DEME_GPU_CALL(cudaMalloc(&d_outN, countPatch * sizeof(float3)));
-        DEME_GPU_CALL(cudaMalloc(&d_outP, countPatch * sizeof(double)));
-        DEME_GPU_CALL(cudaMalloc(&d_outCP, countPatch * sizeof(double3)));
-        DEME_GPU_CALL(cudaMalloc(&d_primW, countPrim * sizeof(double)));
-        DEME_GPU_CALL(cudaMalloc(&d_patchW, countPatch * sizeof(double)));
-
-        DEME_GPU_CALL(cudaMemcpy(d_map, h_map.data(), nPrimTotal * sizeof(contactPairs_t), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(
-            cudaMemcpy(d_patchTypes, h_patchTypes.data(), nPatchTotal * sizeof(contact_t), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_fA, h_fA.data(), nPrimTotal * sizeof(float3), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_fB, h_fB.data(), nPrimTotal * sizeof(float3), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_gA, h_gA.data(), nPrimTotal * sizeof(float3), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_gB, h_gB.data(), nPrimTotal * sizeof(float3), cudaMemcpyHostToDevice));
-
-        granData->geomToPatchMap = d_map;
-        granData->contactForcesA = d_fA;
-        granData->contactForcesB = d_fB;
-        granData->contactPointGeometryA = d_gA;
-        granData->contactPointGeometryB = d_gB;
+        granData->geomToPatchMap = geomToPatchMap.device();
+        granData->contactForcesA = fA.device();
+        granData->contactForcesB = fB.device();
+        granData->contactPointGeometryA = gA.device();
+        granData->contactPointGeometryB = gB.device();
         granData.toDevice();
 
-        buildPatchPrimOffsets(d_map, d_offsets, nPrimTotal, nPatchTotal, stream);
-        computeMaxPrimsPerPatchByType(d_offsets, d_patchTypes, nPatchTotal, d_max3, stream);
+        buildPatchPrimOffsets(geomToPatchMap.device(), offsets.device(), nPrimTotal, nPatchTotal, stream);
+        computeMaxPrimsPerPatchByType(offsets.device(), patchTypes.device(), nPatchTotal, maxPrims.device(), stream);
         DEME_GPU_CALL(cudaStreamSynchronize(stream));
 
-        contactPairs_t h_max3[3] = {0, 0, 0};
-        DEME_GPU_CALL(cudaMemcpy(h_max3, d_max3, 3 * sizeof(contactPairs_t), cudaMemcpyDeviceToHost));
-        require(h_max3[0] == 0 && h_max3[2] == 0, "computeMaxPrimsPerPatchByType wrote unexpected mesh slots");
-        maxFan = h_max3[1];
+        maxPrims.toHost();
+        require(maxPrims[meshContactSlot(SPHERE_TRIANGLE_CONTACT)] == 0 &&
+                    maxPrims[meshContactSlot(TRIANGLE_ANALYTICAL_CONTACT)] == 0,
+                "computeMaxPrimsPerPatchByType wrote unexpected mesh slots");
+        maxFan = maxPrims[meshContactSlot(TRIANGLE_TRIANGLE_CONTACT)];
     }
 
-    ~KernelTestFixture() {
-        cudaFree(d_map);
-        cudaFree(d_patchTypes);
-        cudaFree(d_offsets);
-        cudaFree(d_max3);
-        cudaFree(d_fA);
-        cudaFree(d_fB);
-        cudaFree(d_gA);
-        cudaFree(d_gB);
-        cudaFree(d_outA);
-        cudaFree(d_outN);
-        cudaFree(d_outP);
-        cudaFree(d_outCP);
-        cudaFree(d_primW);
-        cudaFree(d_patchW);
-        cudaStreamDestroy(stream);
-    }
+    ~KernelTestFixture() { cudaStreamDestroy(stream); }
 
     // Poison every output buffer with NaNs so a skipped write can never inherit a prior launch's output.
     void poisonOutputsWithNaN() {
         const double dNaN = std::numeric_limits<double>::quiet_NaN();
         const float fNaN = std::numeric_limits<float>::quiet_NaN();
         const std::vector<double> nanD(countPatch, dNaN);
-        const std::vector<double> nanPrim(countPrim, dNaN);
-        const std::vector<float3> nanF3(countPatch, make_float3(fNaN, fNaN, fNaN));
-        const std::vector<double3> nanD3(countPatch, make_double3(dNaN, dNaN, dNaN));
-        DEME_GPU_CALL(cudaMemcpy(d_outA, nanD.data(), countPatch * sizeof(double), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_outN, nanF3.data(), countPatch * sizeof(float3), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_outP, nanD.data(), countPatch * sizeof(double), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_outCP, nanD3.data(), countPatch * sizeof(double3), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_primW, nanPrim.data(), countPrim * sizeof(double), cudaMemcpyHostToDevice));
-        DEME_GPU_CALL(cudaMemcpy(d_patchW, nanD.data(), countPatch * sizeof(double), cudaMemcpyHostToDevice));
+        outA.setVal(nanD, 0);
+        outN.setVal(std::vector<float3>(countPatch, make_float3(fNaN, fNaN, fNaN)), 0);
+        outP.setVal(nanD, 0);
+        outCP.setVal(std::vector<double3>(countPatch, make_double3(dNaN, dNaN, dNaN)), 0);
+        primW.setVal(std::vector<double>(countPrim, dNaN), 0);
+        patchW.setVal(nanD, 0);
     }
 
     KernelPatchOutput download() {
         DEME_GPU_CALL(cudaStreamSynchronize(stream));
         KernelPatchOutput got;
-        got.area.resize(countPatch);
-        got.normal.resize(countPatch);
-        got.pen.resize(countPatch);
-        got.cp.resize(countPatch);
-        got.primW.resize(countPrim);
-        got.patchW.resize(countPatch);
-        DEME_GPU_CALL(cudaMemcpy(got.area.data(), d_outA, countPatch * sizeof(double), cudaMemcpyDeviceToHost));
-        DEME_GPU_CALL(cudaMemcpy(got.normal.data(), d_outN, countPatch * sizeof(float3), cudaMemcpyDeviceToHost));
-        DEME_GPU_CALL(cudaMemcpy(got.pen.data(), d_outP, countPatch * sizeof(double), cudaMemcpyDeviceToHost));
-        DEME_GPU_CALL(cudaMemcpy(got.cp.data(), d_outCP, countPatch * sizeof(double3), cudaMemcpyDeviceToHost));
-        DEME_GPU_CALL(cudaMemcpy(got.primW.data(), d_primW, countPrim * sizeof(double), cudaMemcpyDeviceToHost));
-        DEME_GPU_CALL(cudaMemcpy(got.patchW.data(), d_patchW, countPatch * sizeof(double), cudaMemcpyDeviceToHost));
+        got.area = outA.getVal(0, countPatch);
+        got.normal = outN.getVal(0, countPatch);
+        got.pen = outP.getVal(0, countPatch);
+        got.cp = outCP.getVal(0, countPatch);
+        got.primW = primW.getVal(0, countPrim);
+        got.patchW = patchW.getVal(0, countPatch);
         return got;
     }
 
-    KernelPatchOutput runVariant(bool useDefaultDispatch, contactPairs_t forcedThreshold = 64) {
+    KernelPatchOutput runVariant(contactPairs_t blockKernelThreshold = PATCH_BLOCK_KERNEL_THRESHOLD) {
         poisonOutputsWithNaN();
-        if (useDefaultDispatch) {
-            aggregatePatchContactsFused(&granData, d_offsets, startPrim, startPatch, countPatch, maxFan, d_outA, d_outN,
-                                        d_outP, d_outCP, d_primW, d_patchW, stream);
-        } else {
-            aggregatePatchContactsFused(&granData, d_offsets, startPrim, startPatch, countPatch, maxFan, d_outA, d_outN,
-                                        d_outP, d_outCP, d_primW, d_patchW, stream, forcedThreshold);
-        }
+        aggregatePatchContactsFused(&granData, offsets.device(), startPrim, startPatch, countPatch, maxFan,
+                                    outA.device(), outN.device(), outP.device(), outCP.device(), primW.device(),
+                                    patchW.device(), stream, blockKernelThreshold);
         return download();
     }
 };
@@ -899,13 +862,13 @@ void verifyFusedKernelAgainstCpu(const std::string& label,
     require(fix.maxFan == expectedMaxFan, label + ": computeMaxPrimsPerPatchByType mismatch");
 
     // Verify forced 1-thread-per-patch, forced 1-block-per-patch, and default dispatch, each with NaN-poisoned outputs.
-    const KernelPatchOutput gotThread = fix.runVariant(false, std::numeric_limits<contactPairs_t>::max());
+    const KernelPatchOutput gotThread = fix.runVariant(std::numeric_limits<contactPairs_t>::max());
     assertKernelOutputMatches(gotThread, ref, label + "[thread]");
 
-    const KernelPatchOutput gotBlock = fix.runVariant(false, 0);
+    const KernelPatchOutput gotBlock = fix.runVariant(0);
     assertKernelOutputMatches(gotBlock, ref, label + "[block]");
 
-    const KernelPatchOutput gotDefault = fix.runVariant(true);
+    const KernelPatchOutput gotDefault = fix.runVariant();
     assertKernelOutputMatches(gotDefault, ref, label + "[default]");
 }
 
@@ -928,7 +891,7 @@ void runNaNPoisonSelfTest() {
 }
 
 // Regression for review Finding 1: exact cancellation, near-cancellation with genuine nonzero resultant,
-// and strict invariance of patch 0..3 when an unrelated neighboring patch switches fan-out 64 <-> 65.
+// and strict invariance of patch 0..3 when an unrelated neighboring patch crosses PATCH_BLOCK_KERNEL_THRESHOLD.
 void runCancellationAndFanoutInvarianceTests() {
     auto buildBatchWithNeighbor = [](int neighborFan) {
         std::vector<KernelPrimInput> prims;
@@ -962,53 +925,52 @@ void runCancellationAndFanoutInvarianceTests() {
         prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(-0.5f, 0.f, 0.f), 0.002, 1e-4});
         ++p;
 
-        // Patch 4: Unrelated neighboring patch whose fan-out switches between 64 (thread) and 65 (block).
+        // Patch 4: Unrelated neighboring patch whose fan-out selects the thread or the block kernel.
         for (int k = 0; k < neighborFan; ++k) {
             prims.push_back({p, make_float3(0.f, 1.f, 0.f), make_float3(0.f, 0.001f * k, 0.f), 5e-4, 1e-5});
         }
         return prims;
     };
 
-    const auto prims64 = buildBatchWithNeighbor(64);
-    const auto prims65 = buildBatchWithNeighbor(65);
     const contactPairs_t nPatch = 5;
     const contactPairs_t sharedPrims = 4 + 8 + 4 + 2;
 
-    // Verify both batches against CPU reference under forced thread, forced block, and default dispatch.
-    verifyFusedKernelAgainstCpu("cancellation_neighbor64", prims64, 0, 0, nPatch);
-    verifyFusedKernelAgainstCpu("cancellation_neighbor65", prims65, 0, 0, nPatch);
+    // The neighbor alone moves the batch from the thread kernel to the block kernel.
+    std::vector<KernelPatchOutput> outputs;
+    for (contactPairs_t neighborFan : {PATCH_BLOCK_KERNEL_THRESHOLD, PATCH_BLOCK_KERNEL_THRESHOLD + 1}) {
+        const auto prims = buildBatchWithNeighbor(neighborFan);
+        const std::string tag = "cancellation_neighbor" + std::to_string(neighborFan);
 
-    // Explicitly compare default-dispatch outputs of patches 0..3 across neighborFan = 64 vs 65.
-    KernelTestFixture fix64(prims64, 0, 0, nPatch);
-    KernelTestFixture fix65(prims65, 0, 0, nPatch);
-    require(fix64.maxFan == 64 && fix65.maxFan == 65, "fanout invariance setup mismatch");
+        // Verify the batch against CPU reference under forced thread, forced block, and default dispatch.
+        verifyFusedKernelAgainstCpu(tag, prims, 0, 0, nPatch);
 
-    const KernelPatchOutput out64 = fix64.runVariant(true);
-    const KernelPatchOutput out65 = fix65.runVariant(true);
+        // Explicitly check default-dispatch outputs of patches 0..3.
+        KernelTestFixture fix(prims, 0, 0, nPatch);
+        require(fix.maxFan == neighborFan, tag + ": fanout invariance setup mismatch");
+        const KernelPatchOutput out = fix.runVariant();
 
-    // Patch 0 & Patch 1 must BOTH cancel cleanly to zero-area fallback in both 64 and 65.
-    for (int pIdx : {0, 1}) {
-        require(out64.area[pIdx] == 0.0 && out65.area[pIdx] == 0.0, "exact cancellation patch must have area == 0");
-        require(out64.pen[pIdx] == -static_cast<double>(DEME_HUGE_FLOAT) &&
-                    out65.pen[pIdx] == -static_cast<double>(DEME_HUGE_FLOAT),
-                "exact cancellation patch with positive pens must fall back to -DEME_HUGE_FLOAT");
-        require(out64.normal[pIdx].z == 1.0f && out65.normal[pIdx].z == 1.0f,
-                "exact cancellation patch must deterministically select primitive 0 normal (+Z)");
+        // Patch 0 & Patch 1 must BOTH cancel cleanly to zero-area fallback.
+        for (int pIdx : {0, 1}) {
+            require(out.area[pIdx] == 0.0, tag + ": exact cancellation patch must have area == 0");
+            require(out.pen[pIdx] == -static_cast<double>(DEME_HUGE_FLOAT),
+                    tag + ": exact cancellation patch with positive pens must fall back to -DEME_HUGE_FLOAT");
+            require(out.normal[pIdx].z == 1.0f,
+                    tag + ": exact cancellation patch must deterministically select primitive 0 normal (+Z)");
+        }
+
+        // Patch 2 & Patch 3 must BOTH keep genuine +Z active contact.
+        near(out.area[2], 3e-4 + 1e-9, tag + ": near-cancel patch 2 area", KERNEL_SCALAR_REL_TOL,
+             KERNEL_SCALAR_ABS_TOL);
+        require(out.normal[2].z == 1.0f, tag + ": near-cancel patch 2 must vote +Z");
+        near(out.area[3], 1e-4 + 1e-12, tag + ": near-cancel patch 3 area", KERNEL_SCALAR_REL_TOL,
+             KERNEL_SCALAR_ABS_TOL);
+        require(out.normal[3].z == 1.0f, tag + ": near-cancel patch 3 must vote +Z");
+
+        outputs.push_back(out);
     }
 
-    // Patch 2 & Patch 3 must BOTH keep genuine +Z active contact in both 64 and 65.
-    near(out64.area[2], 3e-4 + 1e-9, "near-cancel patch 2 area (fan 64)", KERNEL_SCALAR_REL_TOL, KERNEL_SCALAR_ABS_TOL);
-    near(out65.area[2], 3e-4 + 1e-9, "near-cancel patch 2 area (fan 65)", KERNEL_SCALAR_REL_TOL, KERNEL_SCALAR_ABS_TOL);
-    require(out64.normal[2].z == 1.0f && out65.normal[2].z == 1.0f, "near-cancel patch 2 must vote +Z");
-
-    near(out64.area[3], 1e-4 + 1e-12, "near-cancel patch 3 area (fan 64)", KERNEL_SCALAR_REL_TOL,
-         KERNEL_SCALAR_ABS_TOL);
-    near(out65.area[3], 1e-4 + 1e-12, "near-cancel patch 3 area (fan 65)", KERNEL_SCALAR_REL_TOL,
-         KERNEL_SCALAR_ABS_TOL);
-    require(out64.normal[3].z == 1.0f && out65.normal[3].z == 1.0f, "near-cancel patch 3 must vote +Z");
-
-    // Cross-compare patches 0..3 and their 18 primitives directly between neighborFan=64 and neighborFan=65.
-    assertKernelOutputMatches(out65, out64, "neighbor_fanout_64_vs_65", 4, sharedPrims);
+    // Cross-compare patches 0..3 and their 18 primitives directly between the two neighbor fan-outs.
+    assertKernelOutputMatches(outputs[1], outputs[0], "neighbor_fanout_invariance", 4, sharedPrims);
 }
 
 void runKernelUnitTests() {

@@ -166,15 +166,37 @@ void getContactForcesConcerningOwners(float3* d_points,
 // Patch-based voting wrappers for mesh contact correction
 ////////////////////////////////////////////////////////////////////////////////
 
+// Number of contact types with a mesh on at least one side. Only these are aggregated patch by patch.
+constexpr unsigned int NUM_MESH_CONTACT_TYPES = 3;
+
+// Index of a mesh contact type in arrays with one element per mesh contact type, or -1 for any other contact type.
+inline __host__ __device__ constexpr int meshContactSlot(contact_t type) {
+    switch (type) {
+        case SPHERE_TRIANGLE_CONTACT:
+            return 0;
+        case TRIANGLE_TRIANGLE_CONTACT:
+            return 1;
+        case TRIANGLE_ANALYTICAL_CONTACT:
+            return 2;
+        default:
+            return -1;
+    }
+}
+
+// Largest primitives-per-patch fan-out that aggregatePatchContactsFused still handles with one thread per patch.
+constexpr contactPairs_t PATCH_BLOCK_KERNEL_THRESHOLD = 64;
+
 // Build CSR primitive-index offsets patchPrimOffsets[0 .. nPatch] from non-decreasing geomToPatchMap[0 .. nPrim).
+// Every patch in [0, nPatch) must own at least one primitive, as only patches present in the map get an offset. kT
+// ensures this by numbering patches densely from the primitives' own groups.
 void buildPatchPrimOffsets(const contactPairs_t* geomToPatchMap,
                            contactPairs_t* patchPrimOffsets,
                            contactPairs_t nPrim,
                            contactPairs_t nPatch,
                            cudaStream_t& this_stream);
 
-// Compute maximum primitives per patch for each mesh contact type into a 3-element device array:
-// slot 0 = SPHERE_TRIANGLE_CONTACT, slot 1 = TRIANGLE_TRIANGLE_CONTACT, slot 2 = TRIANGLE_ANALYTICAL_CONTACT.
+// Compute maximum primitives per patch for each mesh contact type into a device array of NUM_MESH_CONTACT_TYPES
+// elements, indexed by meshContactSlot().
 void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
                                    const contact_t* contactTypePatch,
                                    contactPairs_t nPatch,
@@ -199,7 +221,7 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
                                  double* primitiveWeightsOut,
                                  double* patchWeightsOut,
                                  cudaStream_t& this_stream,
-                                 contactPairs_t blockKernelThreshold = 64);
+                                 contactPairs_t blockKernelThreshold = PATCH_BLOCK_KERNEL_THRESHOLD);
 
 // Compute per-patch normal-force magnitude and tangential slip speed used by per-triangle diagnostics.
 void computePatchPVScalars(DEMSimParams* simParams,
