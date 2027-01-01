@@ -18,6 +18,7 @@ SET(MODULAR_TESTS
 		DEMTest_AnalyticalConePour
 		DEMTest_CombinedOwners
 		DEMTest_ContactArea
+		DEMTest_ContactDetectionConsistency
 		DEMTest_ContactResistance
 		DEMTest_SpinningCube
 		DEMTest_TorqueFreeRotation
