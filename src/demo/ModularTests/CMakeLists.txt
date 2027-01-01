@@ -13,6 +13,7 @@ SET(LIBRARIES
 SET(MODULAR_TESTS
 		DEMTest_ThreadHandoff
 		DEMTest_StateFinite
+		DEMTest_StepCount
 		DEMTest_AdaptiveTimestep
 		DEMTest_AnalyticalCone
 		DEMTest_AnalyticalConePour

@@ -7,6 +7,7 @@
 #define DEME_DYNAMIC_THREAD_HELPERS_HPP
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <vector>
@@ -15,6 +16,24 @@
 #include <DEM/VariableTypes.h>
 
 namespace deme {
+
+// Number of timesteps needed to cover a duration requested by the user.
+//
+// The workers store the timestep as a float, while the duration is a double. A duration meant as n steps is therefore
+// not exactly n times the stored timestep, and adding up timesteps until the duration is reached can take one step too
+// many (two steps when one is asked for). So a duration that is a whole number of steps up to float rounding is taken
+// as that number. Any other duration is rounded up.
+inline size_t NumStepsToCover(double duration, float step_size) {
+    if (!(duration > 0.0)) {
+        return 0;
+    }
+    const double steps = duration / static_cast<double>(step_size);
+    const double nearest = std::round(steps);
+    // The timestep is rounded to float by the solver, and the duration may have been rounded to float by the user. Each
+    // rounding has a relative error of at most FLT_EPSILON / 2; the remaining factor of 2 is a margin.
+    const bool is_whole = nearest >= 1.0 && std::abs(steps - nearest) <= 2.0 * FLT_EPSILON * steps;
+    return static_cast<size_t>(is_whole ? nearest : std::ceil(steps));
+}
 
 // dT-side future-drift tuner.
 //

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `DoDynamics(T)` no longer makes one step too many when `T` is a whole number of
+  timesteps and the timestep becomes smaller when stored as a float (1e-6, 5e-6,
+  1e-5, ...). `DoStepDynamics()` now makes one step for these timesteps, not two.
+
 ## 3.2.1
 
 - Gyroscopic coupling is enabled by default. Bodies with unequal principal
