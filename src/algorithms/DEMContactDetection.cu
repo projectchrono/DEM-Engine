@@ -17,19 +17,6 @@
 
 namespace deme {
 
-// Forward declarations (helpers are defined later in this TU)
-inline void sortABTypePersistencyByA(bodyID_t* idA,
-                                     bodyID_t* idB,
-                                     contact_t* types,
-                                     notStupidBool_t* persistency,
-                                     bodyID_t* idA_sorted,
-                                     bodyID_t* idB_sorted,
-                                     contact_t* type_sorted,
-                                     notStupidBool_t* persistency_sorted,
-                                     size_t numCnts,
-                                     cudaStream_t& stream,
-                                     DEMSolverScratchData& scratchPad);
-
 inline void primitiveContactArraysResize(size_t nContactPairs,
                                          DualArray<bodyID_t>& idPrimitiveA,
                                          DualArray<bodyID_t>& idPrimitiveB,
@@ -87,6 +74,104 @@ inline void primitiveHistoryArraysResize(size_t nContactPairs,
     granData.toDevice();
 }
 
+// Packed 64-bit deduplication key budget:
+//   [idBits + 9 .. 2*idBits + 8] = idA   (up to 26 bits -> 67,108,864 distinct entity IDs)
+//   [9 .. idBits + 8]            = idB   (up to 26 bits)
+//   [1 .. 8]                     = contactType (8 bits, full contact_t range)
+//   [0]                          = persistSortBit (0 = persistent, 1 = non-persistent)
+// Entity counts exceeding 2^26 (idBits > 26) automatically retain the full-width 2-stage sorting path.
+constexpr unsigned int kPackedDedupIDBitsMax = 26u;
+
+inline unsigned int computePackedIDBits(size_t safe_entity_count) {
+    if (safe_entity_count <= 2) {
+        return 1u;
+    }
+    uint64_t max_id = static_cast<uint64_t>(safe_entity_count - 1);
+    unsigned int bits = 0;
+    while (max_id > 0) {
+        ++bits;
+        max_id >>= 1;
+    }
+    return bits;
+}
+
+inline size_t exclusiveScanFlagsAndCount(notStupidBool_t* flags,
+                                         contactPairs_t* write_offsets,
+                                         size_t n,
+                                         cudaStream_t& this_stream,
+                                         DEMSolverScratchData& scratchPad) {
+    if (n == 0) {
+        return 0;
+    }
+    cubDEMPrefixScan<notStupidBool_t, contactPairs_t>(flags, write_offsets, n, this_stream, scratchPad);
+    contactPairs_t last_offset = 0;
+    notStupidBool_t last_flag = 0;
+    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(&last_offset, write_offsets + (n - 1), sizeof(contactPairs_t),
+                                        cudaMemcpyDeviceToHost, this_stream),
+                        this_stream);
+    DEME_GPU_CALL_ASYNC(
+        cudaMemcpyAsync(&last_flag, flags + (n - 1), sizeof(notStupidBool_t), cudaMemcpyDeviceToHost, this_stream),
+        this_stream);
+    DEME_GPU_CALL(cudaStreamSynchronize(this_stream));
+    return static_cast<size_t>(last_offset) + (last_flag ? 1u : 0u);
+}
+
+inline size_t compactPrimitiveContactsInPlace(DualStruct<DEMDataKT>& granData,
+                                              notStupidBool_t* keep_flags,
+                                              size_t numTotalCnts,
+                                              cudaStream_t& this_stream,
+                                              DEMSolverScratchData& scratchPad) {
+    if (numTotalCnts == 0) {
+        return 0;
+    }
+
+    contactPairs_t* write_offsets = (contactPairs_t*)scratchPad.allocateTempVector(
+        "compact_prim_write_offsets", numTotalCnts * sizeof(contactPairs_t));
+    const size_t numKept = exclusiveScanFlagsAndCount(keep_flags, write_offsets, numTotalCnts, this_stream, scratchPad);
+
+    if (numKept < numTotalCnts) {
+        if (numKept > 0) {
+            const size_t ids_bytes = numKept * sizeof(bodyID_t);
+            const size_t type_bytes = numKept * sizeof(contact_t);
+            const size_t persist_bytes = numKept * sizeof(notStupidBool_t);
+            bodyID_t* keptA = (bodyID_t*)scratchPad.allocateTempVector("compact_prim_idA", ids_bytes);
+            bodyID_t* keptB = (bodyID_t*)scratchPad.allocateTempVector("compact_prim_idB", ids_bytes);
+            contact_t* keptType = (contact_t*)scratchPad.allocateTempVector("compact_prim_type", type_bytes);
+            notStupidBool_t* keptPersist =
+                (notStupidBool_t*)scratchPad.allocateTempVector("compact_prim_persist", persist_bytes);
+
+            const size_t blocks_needed = (numTotalCnts + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+            compactPrimitiveContactsByScan<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                granData->idPrimitiveA, granData->idPrimitiveB, granData->contactTypePrimitive,
+                granData->contactPersistency, keep_flags, write_offsets, keptA, keptB, keptType, keptPersist,
+                numTotalCnts);
+            DEME_GPU_DEBUG_SYNC(this_stream);
+
+            DEME_GPU_CALL_ASYNC(
+                cudaMemcpyAsync(granData->idPrimitiveA, keptA, ids_bytes, cudaMemcpyDeviceToDevice, this_stream),
+                this_stream);
+            DEME_GPU_CALL_ASYNC(
+                cudaMemcpyAsync(granData->idPrimitiveB, keptB, ids_bytes, cudaMemcpyDeviceToDevice, this_stream),
+                this_stream);
+            DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactTypePrimitive, keptType, type_bytes,
+                                                cudaMemcpyDeviceToDevice, this_stream),
+                                this_stream);
+            DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactPersistency, keptPersist, persist_bytes,
+                                                cudaMemcpyDeviceToDevice, this_stream),
+                                this_stream);
+
+            scratchPad.finishUsingTempVector("compact_prim_idA");
+            scratchPad.finishUsingTempVector("compact_prim_idB");
+            scratchPad.finishUsingTempVector("compact_prim_type");
+            scratchPad.finishUsingTempVector("compact_prim_persist");
+        }
+        *scratchPad.numPrimitiveContacts = numKept;
+    }
+
+    scratchPad.finishUsingTempVector("compact_prim_write_offsets");
+    return numKept;
+}
+
 inline void removeNullPrimitiveContacts(DualStruct<DEMDataKT>& granData,
                                         cudaStream_t& this_stream,
                                         DEMSolverScratchData& scratchPad) {
@@ -106,85 +191,44 @@ inline void removeNullPrimitiveContacts(DualStruct<DEMDataKT>& granData,
         keep_flags, granData->contactTypePrimitive, numTotalCnts);
     DEME_GPU_DEBUG_SYNC(this_stream);
 
-    scratchPad.allocateDualStruct("numNonNullPrimitiveContacts");
-    cubDEMSum<notStupidBool_t, size_t>(keep_flags, scratchPad.getDualStructDevice("numNonNullPrimitiveContacts"),
-                                       numTotalCnts, this_stream, scratchPad);
-    scratchPad.syncDualStructDeviceToHost("numNonNullPrimitiveContacts");
-    const size_t numKept = *scratchPad.getDualStructHost("numNonNullPrimitiveContacts");
-
-    if (numKept < numTotalCnts) {
-        const size_t alloc_kept = DEME_MAX((size_t)1, numKept);
-        const size_t ids_bytes = alloc_kept * sizeof(bodyID_t);
-        const size_t type_bytes = alloc_kept * sizeof(contact_t);
-        const size_t persist_bytes = alloc_kept * sizeof(notStupidBool_t);
-        bodyID_t* keptA = (bodyID_t*)scratchPad.allocateTempVector("non_null_primitive_idA", ids_bytes);
-        bodyID_t* keptB = (bodyID_t*)scratchPad.allocateTempVector("non_null_primitive_idB", ids_bytes);
-        contact_t* keptType = (contact_t*)scratchPad.allocateTempVector("non_null_primitive_type", type_bytes);
-        notStupidBool_t* keptPersist =
-            (notStupidBool_t*)scratchPad.allocateTempVector("non_null_primitive_persist", persist_bytes);
-
-        cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(granData->idPrimitiveA, keptA, keep_flags,
-                                                       scratchPad.getDualStructDevice("numNonNullPrimitiveContacts"),
-                                                       numTotalCnts, this_stream, scratchPad);
-        cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(granData->idPrimitiveB, keptB, keep_flags,
-                                                       scratchPad.getDualStructDevice("numNonNullPrimitiveContacts"),
-                                                       numTotalCnts, this_stream, scratchPad);
-        cubDEMSelectFlagged<contact_t, notStupidBool_t>(granData->contactTypePrimitive, keptType, keep_flags,
-                                                        scratchPad.getDualStructDevice("numNonNullPrimitiveContacts"),
-                                                        numTotalCnts, this_stream, scratchPad);
-        cubDEMSelectFlagged<notStupidBool_t, notStupidBool_t>(
-            granData->contactPersistency, keptPersist, keep_flags,
-            scratchPad.getDualStructDevice("numNonNullPrimitiveContacts"), numTotalCnts, this_stream, scratchPad);
-
-        if (numKept > 0) {
-            DEME_GPU_CALL_ASYNC(
-                cudaMemcpyAsync(granData->idPrimitiveA, keptA, ids_bytes, cudaMemcpyDeviceToDevice, this_stream),
-                this_stream);
-            DEME_GPU_CALL_ASYNC(
-                cudaMemcpyAsync(granData->idPrimitiveB, keptB, ids_bytes, cudaMemcpyDeviceToDevice, this_stream),
-                this_stream);
-            DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactTypePrimitive, keptType, type_bytes,
-                                                cudaMemcpyDeviceToDevice, this_stream),
-                                this_stream);
-            DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactPersistency, keptPersist, persist_bytes,
-                                                cudaMemcpyDeviceToDevice, this_stream),
-                                this_stream);
-        }
-
-        *scratchPad.numPrimitiveContacts = numKept;
-        scratchPad.finishUsingTempVector("non_null_primitive_idA");
-        scratchPad.finishUsingTempVector("non_null_primitive_idB");
-        scratchPad.finishUsingTempVector("non_null_primitive_type");
-        scratchPad.finishUsingTempVector("non_null_primitive_persist");
-    }
-
-    scratchPad.finishUsingDualStruct("numNonNullPrimitiveContacts");
+    compactPrimitiveContactsInPlace(granData, keep_flags, numTotalCnts, this_stream, scratchPad);
     scratchPad.finishUsingTempVector("non_null_primitive_keep_flags");
 }
 
 inline void removeDuplicateContacts(DualStruct<DEMDataKT>& granData,
-                                    bodyID_t* idA_sorted,
-                                    bodyID_t* idB_sorted,
-                                    contact_t* contactType_sorted,
-                                    notStupidBool_t* persistency_sorted,
+                                    const bodyID_t* srcA,
+                                    const bodyID_t* srcB,
+                                    const contact_t* srcType,
+                                    const notStupidBool_t* srcPersist,
                                     DualArray<bodyID_t>& idPrimitiveA,
                                     DualArray<bodyID_t>& idPrimitiveB,
                                     DualArray<contact_t>& contactTypePrimitive,
                                     DualArray<notStupidBool_t>& contactPersistency,
                                     bool process_persistency,
-                                    bodyID_t safe_entity_count,
+                                    size_t safe_entity_count,
                                     size_t numTotalCnts,
                                     cudaStream_t& this_stream,
-                                    DEMSolverScratchData& scratchPad) {
-    (void)safe_entity_count;
+                                    DEMSolverScratchData& scratchPad,
+                                    bool force_fallback = false,
+                                    bool* out_used_packed = nullptr) {
     if (numTotalCnts == 0) {
+        *scratchPad.numPrimitiveContacts = 0;
+        if (out_used_packed != nullptr) {
+            *out_used_packed = false;
+        }
         return;
     }
 
-    // Old approach used an O(k^2) duplicate check per idA group. Under heavy mesh contact, k can be large enough to
-    // dominate contact detection. Sort contacts to make duplicates adjacent, then keep the first entry per
-    // (idA, idB, contactType) triple. If requested, persistent contacts sort before non-persistent duplicates.
+    // Sort contacts lexicographically by (idA, idB, contactType, persistency_priority) using stable CUB radix sort,
+    // then keep the first entry per unique (idA, idB, contactType) triple. When entity IDs fit in 26 bits (< 2^26),
+    // pack all four fields into a single 64-bit key (1 radix sort + 1 scan + 1 fused gather/compact). Otherwise
+    // retain the full-width 2-stage radix sort (sort by (idB, type, persist), then stable sort by idA).
     const size_t blocks_needed = (numTotalCnts + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+    const unsigned int id_bits = computePackedIDBits(safe_entity_count);
+    const bool use_packed = (!force_fallback && id_bits <= kPackedDedupIDBitsMax);
+    if (out_used_packed != nullptr) {
+        *out_used_packed = use_packed;
+    }
 
     const size_t key_bytes = numTotalCnts * sizeof(unsigned long long);
     unsigned long long* key_in = (unsigned long long*)scratchPad.allocateTempVector("dedup_key_in", key_bytes);
@@ -194,141 +238,121 @@ inline void removeDuplicateContacts(DualStruct<DEMDataKT>& granData,
     contactPairs_t* idx = (contactPairs_t*)scratchPad.allocateTempVector("dedup_idx", idx_bytes);
     contactPairs_t* idx_sorted = (contactPairs_t*)scratchPad.allocateTempVector("dedup_idx_sorted", idx_bytes);
 
-    const size_t ids_bytes = numTotalCnts * sizeof(bodyID_t);
-    const size_t types_bytes = numTotalCnts * sizeof(contact_t);
-    const size_t pers_bytes = numTotalCnts * sizeof(notStupidBool_t);
-    bodyID_t* idA_byB = (bodyID_t*)scratchPad.allocateTempVector("dedup_idA_byB", ids_bytes);
-    bodyID_t* idB_byB = (bodyID_t*)scratchPad.allocateTempVector("dedup_idB_byB", ids_bytes);
-    contact_t* type_byB = (contact_t*)scratchPad.allocateTempVector("dedup_type_byB", types_bytes);
-    notStupidBool_t* pers_byB = (notStupidBool_t*)scratchPad.allocateTempVector("dedup_persist_byB", pers_bytes);
+    notStupidBool_t* retain_flags =
+        (notStupidBool_t*)scratchPad.allocateTempVector("retain_flags", numTotalCnts * sizeof(notStupidBool_t));
+    contactPairs_t* final_perm = nullptr;
 
-    if (blocks_needed > 0) {
-        buildKeyBTypePersist<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-            idB_sorted, contactType_sorted, persistency_sorted, key_in, numTotalCnts, process_persistency);
+    if (use_packed) {
+        buildPackedContactKeyAndIndex<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+            srcA, srcB, srcType, srcPersist, key_in, idx, numTotalCnts, id_bits, process_persistency);
         DEME_GPU_DEBUG_SYNC(this_stream);
-        lineNumbers<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(idx, numTotalCnts);
-        DEME_GPU_DEBUG_SYNC(this_stream);
-    }
 
-    cubDEMSortByKeys<unsigned long long, contactPairs_t>(key_in, key_sorted, idx, idx_sorted, numTotalCnts, this_stream,
-                                                         scratchPad);
-    if (blocks_needed > 0) {
+        const int begin_bit = process_persistency ? 0 : 1;
+        const int end_bit = static_cast<int>(2u * id_bits + 9u);
+        cubDEMSortByKeys<unsigned long long, contactPairs_t>(key_in, key_sorted, idx, idx_sorted, numTotalCnts,
+                                                             this_stream, scratchPad, begin_bit, end_bit);
+
+        markUniquePackedKeys<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+            key_sorted, retain_flags, numTotalCnts);
+        DEME_GPU_DEBUG_SYNC(this_stream);
+        final_perm = idx_sorted;
+    } else {
+        // Retained full-width 32-bit ID fallback: stable sort by (idB, contactType, persistency), then stable sort
+        // by idA composing the first permutation directly so ties preserve original input order.
+        buildKeyBTypePersistAndIndex<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+            srcB, srcType, srcPersist, key_in, idx, numTotalCnts, process_persistency);
+        DEME_GPU_DEBUG_SYNC(this_stream);
+
+        cubDEMSortByKeys<unsigned long long, contactPairs_t>(key_in, key_sorted, idx, idx_sorted, numTotalCnts,
+                                                             this_stream, scratchPad);
+
+        const size_t ids_bytes = numTotalCnts * sizeof(bodyID_t);
+        bodyID_t* idA_byB = (bodyID_t*)scratchPad.allocateTempVector("dedup_idA_byB", ids_bytes);
+        bodyID_t* idA_sorted_tmp = (bodyID_t*)scratchPad.allocateTempVector("dedup_idA_sorted_tmp", ids_bytes);
         gatherByIndex<bodyID_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-            idA_sorted, idA_byB, idx_sorted, numTotalCnts);
+            srcA, idA_byB, idx_sorted, numTotalCnts);
         DEME_GPU_DEBUG_SYNC(this_stream);
-        gatherByIndex<bodyID_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-            idB_sorted, idB_byB, idx_sorted, numTotalCnts);
+
+        // Reuse `idx` as the composed output permutation buffer.
+        cubDEMSortByKeys<bodyID_t, contactPairs_t>(idA_byB, idA_sorted_tmp, idx_sorted, idx, numTotalCnts, this_stream,
+                                                   scratchPad);
+
+        markUniqueTriplesByIndex<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+            srcA, srcB, srcType, idx, retain_flags, numTotalCnts);
         DEME_GPU_DEBUG_SYNC(this_stream);
-        gatherByIndex<contact_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-            contactType_sorted, type_byB, idx_sorted, numTotalCnts);
-        DEME_GPU_DEBUG_SYNC(this_stream);
-        gatherByIndex<notStupidBool_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-            persistency_sorted, pers_byB, idx_sorted, numTotalCnts);
-        DEME_GPU_DEBUG_SYNC(this_stream);
+
+        scratchPad.finishUsingTempVector("dedup_idA_byB");
+        scratchPad.finishUsingTempVector("dedup_idA_sorted_tmp");
+        final_perm = idx;
     }
 
-    sortABTypePersistencyByA(idA_byB, idB_byB, type_byB, pers_byB, idA_sorted, idB_sorted, contactType_sorted,
-                             persistency_sorted, numTotalCnts, this_stream, scratchPad);
+    contactPairs_t* write_offsets =
+        (contactPairs_t*)scratchPad.allocateTempVector("dedup_write_offsets", idx_bytes);
+    const size_t numRetained =
+        exclusiveScanFlagsAndCount(retain_flags, write_offsets, numTotalCnts, this_stream, scratchPad);
 
-    size_t retain_flags_size = numTotalCnts * sizeof(notStupidBool_t);
-    notStupidBool_t* retain_flags = (notStupidBool_t*)scratchPad.allocateTempVector("retain_flags", retain_flags_size);
-    if (blocks_needed > 0) {
-        markUniqueTriples<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-            idA_sorted, idB_sorted, contactType_sorted, retain_flags, numTotalCnts);
-        DEME_GPU_DEBUG_SYNC(this_stream);
+    const bool aliased = (srcA == granData->idPrimitiveA || srcB == granData->idPrimitiveB ||
+                          srcType == granData->contactTypePrimitive ||
+                          (process_persistency && srcPersist == granData->contactPersistency));
+
+    if (numRetained > idPrimitiveA.size()) {
+        primitiveContactArraysResize(numRetained, idPrimitiveA, idPrimitiveB, contactTypePrimitive, contactPersistency,
+                                     granData);
     }
 
-    // Then remove redundency based on the flag array...
-    // Note the contactPersistency array is managed by the current contact arr. It will also be copied over.
-    scratchPad.allocateDualStruct("numRetainedCnts");
-    cubDEMSum<notStupidBool_t, size_t>(retain_flags, scratchPad.getDualStructDevice("numRetainedCnts"), numTotalCnts,
-                                       this_stream, scratchPad);
-    scratchPad.syncDualStructDeviceToHost("numRetainedCnts");
-    size_t* pNumRetainedCnts = scratchPad.getDualStructHost("numRetainedCnts");
-    // DEME_DEBUG_PRINTF("Found %zu contacts, including user-specified persistent contacts.",
-    //                        *pNumRetainedCnts);
-    // Potentially need to resize the contact arrays
-    if (*pNumRetainedCnts > idPrimitiveA.size()) {
-        primitiveContactArraysResize(*pNumRetainedCnts, idPrimitiveA, idPrimitiveB, contactTypePrimitive,
-                                     contactPersistency, granData);
-    }
-    // Then select those needed contacts
-    cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(idA_sorted, granData->idPrimitiveA, retain_flags,
-                                                   scratchPad.getDualStructDevice("numRetainedCnts"), numTotalCnts,
-                                                   this_stream, scratchPad);
-    cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(idB_sorted, granData->idPrimitiveB, retain_flags,
-                                                   scratchPad.getDualStructDevice("numRetainedCnts"), numTotalCnts,
-                                                   this_stream, scratchPad);
-    cubDEMSelectFlagged<contact_t, notStupidBool_t>(contactType_sorted, granData->contactTypePrimitive, retain_flags,
-                                                    scratchPad.getDualStructDevice("numRetainedCnts"), numTotalCnts,
-                                                    this_stream, scratchPad);
-    if (process_persistency) {
-        cubDEMSelectFlagged<notStupidBool_t, notStupidBool_t>(
-            persistency_sorted, granData->contactPersistency, retain_flags,
-            scratchPad.getDualStructDevice("numRetainedCnts"), numTotalCnts, this_stream, scratchPad);
-    }
-    scratchPad.syncDualStructDeviceToHost(
-        "numRetainedCnts");  // In theory no need, but when CONTACT_IS_PERSISTENT is not 1...
-    // DEME_DEBUG_PRINTF("CUB confirms there are %zu contacts, including user-specified persistent
-    // contacts.", *pNumRetainedCnts);
-    // std::cout << "Contacts after duplication check: " << std::endl;
-    // displayDeviceArray<bodyID_t>(granData->idPrimitiveA, *pNumRetainedCnts);
-    // displayDeviceArray<bodyID_t>(granData->idPrimitiveB, *pNumRetainedCnts);
-    // displayDeviceArray<contact_t>(granData->contactTypePrimitive, *pNumRetainedCnts);
-    // displayDeviceArray<notStupidBool_t>(granData->contactPersistency, *pNumRetainedCnts);
+    if (numRetained > 0) {
+        if (!aliased) {
+            compactSortedContactsByScan<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                srcA, srcB, srcType, srcPersist, final_perm, retain_flags, write_offsets, granData->idPrimitiveA,
+                granData->idPrimitiveB, granData->contactTypePrimitive,
+                process_persistency ? granData->contactPersistency : nullptr, numTotalCnts);
+            DEME_GPU_DEBUG_SYNC(this_stream);
+        } else {
+            const size_t out_ids_bytes = numRetained * sizeof(bodyID_t);
+            const size_t out_type_bytes = numRetained * sizeof(contact_t);
+            const size_t out_persist_bytes = numRetained * sizeof(notStupidBool_t);
+            bodyID_t* outA = (bodyID_t*)scratchPad.allocateTempVector("dedup_out_idA", out_ids_bytes);
+            bodyID_t* outB = (bodyID_t*)scratchPad.allocateTempVector("dedup_out_idB", out_ids_bytes);
+            contact_t* outType = (contact_t*)scratchPad.allocateTempVector("dedup_out_type", out_type_bytes);
+            notStupidBool_t* outPersist =
+                process_persistency
+                    ? (notStupidBool_t*)scratchPad.allocateTempVector("dedup_out_persist", out_persist_bytes)
+                    : nullptr;
 
-    // And update the number of contacts.
-    *scratchPad.numPrimitiveContacts = *pNumRetainedCnts;
-    scratchPad.finishUsingDualStruct("numRetainedCnts");
+            compactSortedContactsByScan<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                srcA, srcB, srcType, srcPersist, final_perm, retain_flags, write_offsets, outA, outB, outType,
+                outPersist, numTotalCnts);
+            DEME_GPU_DEBUG_SYNC(this_stream);
 
-    // Unclaim all temp vectors
+            DEME_GPU_CALL_ASYNC(
+                cudaMemcpyAsync(granData->idPrimitiveA, outA, out_ids_bytes, cudaMemcpyDeviceToDevice, this_stream),
+                this_stream);
+            DEME_GPU_CALL_ASYNC(
+                cudaMemcpyAsync(granData->idPrimitiveB, outB, out_ids_bytes, cudaMemcpyDeviceToDevice, this_stream),
+                this_stream);
+            DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactTypePrimitive, outType, out_type_bytes,
+                                                cudaMemcpyDeviceToDevice, this_stream),
+                                this_stream);
+            if (process_persistency) {
+                DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactPersistency, outPersist, out_persist_bytes,
+                                                    cudaMemcpyDeviceToDevice, this_stream),
+                                    this_stream);
+                scratchPad.finishUsingTempVector("dedup_out_persist");
+            }
+            scratchPad.finishUsingTempVector("dedup_out_idA");
+            scratchPad.finishUsingTempVector("dedup_out_idB");
+            scratchPad.finishUsingTempVector("dedup_out_type");
+        }
+    }
+
+    *scratchPad.numPrimitiveContacts = numRetained;
+
+    scratchPad.finishUsingTempVector("dedup_write_offsets");
     scratchPad.finishUsingTempVector("retain_flags");
     scratchPad.finishUsingTempVector("dedup_key_in");
     scratchPad.finishUsingTempVector("dedup_key_sorted");
     scratchPad.finishUsingTempVector("dedup_idx");
     scratchPad.finishUsingTempVector("dedup_idx_sorted");
-    scratchPad.finishUsingTempVector("dedup_idA_byB");
-    scratchPad.finishUsingTempVector("dedup_idB_byB");
-    scratchPad.finishUsingTempVector("dedup_type_byB");
-    scratchPad.finishUsingTempVector("dedup_persist_byB");
-}
-
-inline void sortABTypePersistencyByA(bodyID_t* idA,
-                                     bodyID_t* idB,
-                                     contact_t* types,
-                                     notStupidBool_t* persistency,
-                                     bodyID_t* idA_sorted,
-                                     bodyID_t* idB_sorted,
-                                     contact_t* type_sorted,
-                                     notStupidBool_t* persistency_sorted,
-                                     size_t numCnts,
-                                     cudaStream_t& stream,
-                                     DEMSolverScratchData& scratchPad) {
-    const size_t idx_bytes = numCnts * sizeof(contactPairs_t);
-    contactPairs_t* idx = (contactPairs_t*)scratchPad.allocateTempVector("sortAB_idx", idx_bytes);
-    contactPairs_t* idx_sorted = (contactPairs_t*)scratchPad.allocateTempVector("sortAB_idx_sorted", idx_bytes);
-
-    const size_t blocks_needed = (numCnts + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-    if (blocks_needed > 0) {
-        lineNumbers<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(idx, numCnts);
-        DEME_GPU_DEBUG_SYNC(stream);
-    }
-    cubDEMSortByKeys<bodyID_t, contactPairs_t>(idA, idA_sorted, idx, idx_sorted, numCnts, stream, scratchPad);
-
-    if (blocks_needed > 0) {
-        gatherByIndex<bodyID_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
-            idB, idB_sorted, idx_sorted, numCnts);
-        DEME_GPU_DEBUG_SYNC(stream);
-        gatherByIndex<contact_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
-            types, type_sorted, idx_sorted, numCnts);
-        DEME_GPU_DEBUG_SYNC(stream);
-        gatherByIndex<notStupidBool_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
-            persistency, persistency_sorted, idx_sorted, numCnts);
-        DEME_GPU_DEBUG_SYNC(stream);
-    }
-
-    scratchPad.finishUsingTempVector("sortAB_idx");
-    scratchPad.finishUsingTempVector("sortAB_idx_sorted");
 }
 
 inline void sortABTypePersistencyByType(bodyID_t* idA,
@@ -354,14 +378,9 @@ inline void sortABTypePersistencyByType(bodyID_t* idA,
     cubDEMSortByKeys<contact_t, contactPairs_t>(types, type_sorted, idx, idx_sorted, numCnts, stream, scratchPad);
 
     if (blocks_needed > 0) {
-        gatherByIndex<bodyID_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
-            idA, idA_sorted, idx_sorted, numCnts);
-        DEME_GPU_DEBUG_SYNC(stream);
-        gatherByIndex<bodyID_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
-            idB, idB_sorted, idx_sorted, numCnts);
-        DEME_GPU_DEBUG_SYNC(stream);
-        gatherByIndex<notStupidBool_t><<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
-            persistency, persistency_sorted, idx_sorted, numCnts);
+        gatherPrimitiveContactsByIndex<<<dim3(blocks_needed), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, stream>>>(
+            idA, idB, nullptr, persistency, nullptr, idx_sorted, idA_sorted, idB_sorted, nullptr, persistency_sorted,
+            nullptr, NOT_A_CONTACT, numCnts);
         DEME_GPU_DEBUG_SYNC(stream);
     }
 
@@ -453,12 +472,7 @@ inline void stabilizeFloodedPatchIslandIDs(DualStruct<DEMDataKT>& granData,
     contactPairs_t* prevIdx = (contactPairs_t*)scratchPad.allocateTempVector("stablePrevIdx", prev_idx_bytes);
     contactPairs_t* prevIdxSorted =
         (contactPairs_t*)scratchPad.allocateTempVector("stablePrevIdxSorted", prev_idx_bytes);
-    contactPairs_t* prevByLoIdx = (contactPairs_t*)scratchPad.allocateTempVector("stablePrevByLoIdx", prev_idx_bytes);
-    contactPairs_t* prevByLoIdxSorted =
-        (contactPairs_t*)scratchPad.allocateTempVector("stablePrevByLoIdxSorted", prev_idx_bytes);
 
-    bodyID_t* prevIslandByLo = (bodyID_t*)scratchPad.allocateTempVector(
-        "stablePrevIslandByLo", numPreviousPrimitiveContacts * sizeof(bodyID_t));
     bodyID_t* prevIslandSorted = (bodyID_t*)scratchPad.allocateTempVector(
         "stablePrevIslandSorted", numPreviousPrimitiveContacts * sizeof(bodyID_t));
 
@@ -475,20 +489,13 @@ inline void stabilizeFloodedPatchIslandIDs(DualStruct<DEMDataKT>& granData,
     gatherByIndex<uint64_t><<<dim3(prev_blocks), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
         prevKeyHi, prevKeyHiByLo, prevIdxSorted, numPreviousPrimitiveContacts);
     DEME_GPU_DEBUG_SYNC(this_stream);
-    gatherByIndex<bodyID_t><<<dim3(prev_blocks), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-        previous_primitivePatchIsland.data(), prevIslandByLo, prevIdxSorted, numPreviousPrimitiveContacts);
-    DEME_GPU_DEBUG_SYNC(this_stream);
 
-    lineNumbers<<<dim3(prev_blocks), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(prevByLoIdx,
-                                                                                         numPreviousPrimitiveContacts);
-    DEME_GPU_DEBUG_SYNC(this_stream);
-    cubDEMSortByKeys<uint64_t, contactPairs_t>(prevKeyHiByLo, prevKeyHiSorted, prevByLoIdx, prevByLoIdxSorted,
+    // Compose prevIdxSorted directly into Sort 2 -> reuse prevIdx for the final composed permutation.
+    cubDEMSortByKeys<uint64_t, contactPairs_t>(prevKeyHiByLo, prevKeyHiSorted, prevIdxSorted, prevIdx,
                                                numPreviousPrimitiveContacts, this_stream, scratchPad);
-    gatherByIndex<uint64_t><<<dim3(prev_blocks), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-        prevKeyLoSorted, prevKeyLoSortedByHi, prevByLoIdxSorted, numPreviousPrimitiveContacts);
-    DEME_GPU_DEBUG_SYNC(this_stream);
-    gatherByIndex<bodyID_t><<<dim3(prev_blocks), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-        prevIslandByLo, prevIslandSorted, prevByLoIdxSorted, numPreviousPrimitiveContacts);
+    gatherTwoArraysU64BodyID<<<dim3(prev_blocks), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+        prevKeyLo, previous_primitivePatchIsland.data(), prevIdx, prevKeyLoSortedByHi, prevIslandSorted,
+        numPreviousPrimitiveContacts);
     DEME_GPU_DEBUG_SYNC(this_stream);
 
     const size_t curr_vote_bytes = numCurrentPrimitiveContacts * sizeof(uint64_t);
@@ -513,9 +520,6 @@ inline void stabilizeFloodedPatchIslandIDs(DualStruct<DEMDataKT>& granData,
     scratchPad.finishUsingTempVector("stableVoteFlags");
     scratchPad.finishUsingTempVector("stableVoteKeysAll");
     scratchPad.finishUsingTempVector("stablePrevIslandSorted");
-    scratchPad.finishUsingTempVector("stablePrevIslandByLo");
-    scratchPad.finishUsingTempVector("stablePrevByLoIdxSorted");
-    scratchPad.finishUsingTempVector("stablePrevByLoIdx");
     scratchPad.finishUsingTempVector("stablePrevIdxSorted");
     scratchPad.finishUsingTempVector("stablePrevIdx");
     scratchPad.finishUsingTempVector("stablePrevKeyLoSortedByHi");
@@ -1418,6 +1422,9 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
         // -----------------------------------------------------------------------------------------------------------
 
         // At user API level, persistent contacts are only supported for history-based models.
+        const size_t dedup_entity_limit = std::max(
+            {static_cast<size_t>(simParams->nSpheresGM), static_cast<size_t>(simParams->nTriGM),
+             static_cast<size_t>(simParams->nAnalGM)});
         if (solverFlags.hasPersistentContacts) {
             if (solverFlags.isHistoryless) {
                 DEME_ERROR(std::string(
@@ -1425,117 +1432,88 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     "persistency is a part of the history).\nYou can use a different force model, and if you have to "
                     "use this one, add a placeholder wildcard."));
             }
-            // A bool array to help find what persistent contacts from the prev array need to be processed...
-            // Contact persistency array is kT-only, and since the solver does not modify it, it can be seen as the
-            // prev-primitive contact array's persistency info.
-            size_t flag_arr_bytes = (*scratchPad.numPrevPrimitiveContacts) * sizeof(notStupidBool_t);
-            notStupidBool_t* grab_flags = (notStupidBool_t*)scratchPad.allocateTempVector("grab_flags", flag_arr_bytes);
-            size_t blocks_needed_for_flagging =
-                (*scratchPad.numPrevPrimitiveContacts + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-            if (blocks_needed_for_flagging > 0) {
+            const size_t numPrevPrim = *scratchPad.numPrevPrimitiveContacts;
+            const size_t numCurrPrim = *scratchPad.numPrimitiveContacts;
+            size_t numPersistCnts = 0;
+
+            notStupidBool_t* grab_flags = nullptr;
+            contactPairs_t* grab_offsets = nullptr;
+            if (numPrevPrim > 0) {
+                grab_flags = (notStupidBool_t*)scratchPad.allocateTempVector(
+                    "grab_flags", numPrevPrim * sizeof(notStupidBool_t));
+                grab_offsets = (contactPairs_t*)scratchPad.allocateTempVector(
+                    "grab_offsets", numPrevPrim * sizeof(contactPairs_t));
+                const size_t blocks_needed_for_flagging =
+                    (numPrevPrim + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
                 markBoolIf<<<dim3(blocks_needed_for_flagging), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                    grab_flags, granData->contactPersistency, CONTACT_IS_PERSISTENT,
-                    *scratchPad.numPrevPrimitiveContacts);
+                    grab_flags, granData->contactPersistency, CONTACT_IS_PERSISTENT, numPrevPrim);
                 DEME_GPU_DEBUG_SYNC(this_stream);
+                numPersistCnts =
+                    exclusiveScanFlagsAndCount(grab_flags, grab_offsets, numPrevPrim, this_stream, scratchPad);
             }
-            // Store the number of persistent contacts
-            scratchPad.allocateDualStruct("numPersistCnts");
 
-            // Then extract the persistent array
-            // This many elements are sufficient, at very least...
-            size_t selected_ids_bytes = (*scratchPad.numPrevPrimitiveContacts) * sizeof(bodyID_t);
-            size_t selected_types_bytes = (*scratchPad.numPrevPrimitiveContacts) * sizeof(contact_t);
-            bodyID_t* selected_idA = (bodyID_t*)scratchPad.allocateTempVector("selected_idA", selected_ids_bytes);
-            bodyID_t* selected_idB = (bodyID_t*)scratchPad.allocateTempVector("selected_idB", selected_ids_bytes);
-            contact_t* selected_types =
-                (contact_t*)scratchPad.allocateTempVector("selected_types", selected_types_bytes);
+            // Concatenate persistent primitive contacts (first) and newly detected contacts (following).
+            const size_t numTotalCnts = numCurrPrim + numPersistCnts;
+            if (numTotalCnts > 0) {
+                const size_t total_ids_bytes = numTotalCnts * sizeof(bodyID_t);
+                const size_t total_types_bytes = numTotalCnts * sizeof(contact_t);
+                const size_t total_persistency_bytes = numTotalCnts * sizeof(notStupidBool_t);
+                bodyID_t* total_idA = (bodyID_t*)scratchPad.allocateTempVector("total_idA", total_ids_bytes);
+                bodyID_t* total_idB = (bodyID_t*)scratchPad.allocateTempVector("total_idB", total_ids_bytes);
+                contact_t* total_types = (contact_t*)scratchPad.allocateTempVector("total_types", total_types_bytes);
+                notStupidBool_t* total_persistency =
+                    (notStupidBool_t*)scratchPad.allocateTempVector("total_persistency", total_persistency_bytes);
 
-            cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(granData->previous_idPrimitiveA, selected_idA, grab_flags,
-                                                           scratchPad.getDualStructDevice("numPersistCnts"),
-                                                           *scratchPad.numPrevPrimitiveContacts, this_stream,
-                                                           scratchPad);
-            cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(granData->previous_idPrimitiveB, selected_idB, grab_flags,
-                                                           scratchPad.getDualStructDevice("numPersistCnts"),
-                                                           *scratchPad.numPrevPrimitiveContacts, this_stream,
-                                                           scratchPad);
-            cubDEMSelectFlagged<contact_t, notStupidBool_t>(
-                granData->previous_contactTypePrimitive, selected_types, grab_flags,
-                scratchPad.getDualStructDevice("numPersistCnts"), *scratchPad.numPrevPrimitiveContacts, this_stream,
-                scratchPad);
-            // Those flag selections give the same result. Bring it to host.
-            scratchPad.syncDualStructDeviceToHost("numPersistCnts");
-            size_t* pNumPersistCnts = scratchPad.getDualStructHost("numPersistCnts");
-
-            // Then concatenate the persistent primitive contacts (goes first) and the newly detected contacts (follows
-            // after)
-            size_t total_ids_bytes = (*scratchPad.numPrimitiveContacts + *pNumPersistCnts) * sizeof(bodyID_t);
-            size_t total_types_bytes = (*scratchPad.numPrimitiveContacts + *pNumPersistCnts) * sizeof(contact_t);
-            size_t total_persistency_bytes =
-                (*scratchPad.numPrimitiveContacts + *pNumPersistCnts) * sizeof(notStupidBool_t);
-            selected_ids_bytes = (*pNumPersistCnts) * sizeof(bodyID_t);
-            selected_types_bytes = (*pNumPersistCnts) * sizeof(contact_t);
-            bodyID_t* total_idA = (bodyID_t*)scratchPad.allocateTempVector("total_idA", total_ids_bytes);
-            bodyID_t* total_idB = (bodyID_t*)scratchPad.allocateTempVector("total_idB", total_ids_bytes);
-            contact_t* total_types = (contact_t*)scratchPad.allocateTempVector("total_types", total_types_bytes);
-            notStupidBool_t* total_persistency =
-                (notStupidBool_t*)scratchPad.allocateTempVector("total_persistency", total_persistency_bytes);
-            DEME_GPU_CALL(cudaMemcpy(total_idA, selected_idA, selected_ids_bytes, cudaMemcpyDeviceToDevice));
-            DEME_GPU_CALL(cudaMemcpy(total_idA + *pNumPersistCnts, granData->idPrimitiveA,
-                                     total_ids_bytes - selected_ids_bytes, cudaMemcpyDeviceToDevice));
-            DEME_GPU_CALL(cudaMemcpy(total_idB, selected_idB, selected_ids_bytes, cudaMemcpyDeviceToDevice));
-            DEME_GPU_CALL(cudaMemcpy(total_idB + *pNumPersistCnts, granData->idPrimitiveB,
-                                     total_ids_bytes - selected_ids_bytes, cudaMemcpyDeviceToDevice));
-            DEME_GPU_CALL(cudaMemcpy(total_types, selected_types, selected_types_bytes, cudaMemcpyDeviceToDevice));
-            DEME_GPU_CALL(cudaMemcpy(total_types + *pNumPersistCnts, granData->contactTypePrimitive,
-                                     total_types_bytes - selected_types_bytes, cudaMemcpyDeviceToDevice));
-            // For the selected portion, persistency is all 1, the rest is all 0
-            DEME_GPU_CALL(cudaMemset(total_persistency, CONTACT_NOT_PERSISTENT, total_persistency_bytes));
-            size_t blocks_needed_for_setting_1 =
-                (*pNumPersistCnts + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-            if (blocks_needed_for_setting_1 > 0) {
-                setArr<<<dim3(blocks_needed_for_setting_1), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                    total_persistency, *pNumPersistCnts, CONTACT_IS_PERSISTENT);
+                if (numPersistCnts > 0) {
+                    const size_t blocks_prev =
+                        (numPrevPrim + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+                    compactPrimitiveContactsByScan<<<dim3(blocks_prev), dim3(DEME_MAX_THREADS_PER_BLOCK), 0,
+                                                     this_stream>>>(
+                        granData->previous_idPrimitiveA, granData->previous_idPrimitiveB,
+                        granData->previous_contactTypePrimitive, nullptr, grab_flags, grab_offsets, total_idA,
+                        total_idB, total_types, nullptr, numPrevPrim);
+                    DEME_GPU_DEBUG_SYNC(this_stream);
+                }
+                if (numCurrPrim > 0) {
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(total_idA + numPersistCnts, granData->idPrimitiveA,
+                                                        numCurrPrim * sizeof(bodyID_t), cudaMemcpyDeviceToDevice,
+                                                        this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(total_idB + numPersistCnts, granData->idPrimitiveB,
+                                                        numCurrPrim * sizeof(bodyID_t), cudaMemcpyDeviceToDevice,
+                                                        this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(total_types + numPersistCnts, granData->contactTypePrimitive,
+                                                        numCurrPrim * sizeof(contact_t), cudaMemcpyDeviceToDevice,
+                                                        this_stream),
+                                        this_stream);
+                }
+                const size_t blocks_total =
+                    (numTotalCnts + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+                fillSplitPersistency<<<dim3(blocks_total), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                    total_persistency, numPersistCnts, numTotalCnts);
                 DEME_GPU_DEBUG_SYNC(this_stream);
+
+                if (numPrevPrim > 0) {
+                    scratchPad.finishUsingTempVector("grab_flags");
+                    scratchPad.finishUsingTempVector("grab_offsets");
+                }
+
+                removeDuplicateContacts(granData, total_idA, total_idB, total_types, total_persistency, idPrimitiveA,
+                                        idPrimitiveB, contactTypePrimitive, contactPersistency, true,
+                                        dedup_entity_limit, numTotalCnts, this_stream, scratchPad);
+
+                scratchPad.finishUsingTempVector("total_idA");
+                scratchPad.finishUsingTempVector("total_idB");
+                scratchPad.finishUsingTempVector("total_types");
+                scratchPad.finishUsingTempVector("total_persistency");
+            } else {
+                if (numPrevPrim > 0) {
+                    scratchPad.finishUsingTempVector("grab_flags");
+                    scratchPad.finishUsingTempVector("grab_offsets");
+                }
+                *scratchPad.numPrimitiveContacts = 0;
             }
-            scratchPad.finishUsingTempVector("grab_flags");
-            scratchPad.finishUsingTempVector("selected_idA");
-            scratchPad.finishUsingTempVector("selected_idB");
-            scratchPad.finishUsingTempVector("selected_types");
-
-            // Then remove potential redundency in the current contact array.
-            // To do that, we sort by idA...
-            size_t numTotalCnts = *scratchPad.numPrimitiveContacts + *pNumPersistCnts;
-            contact_t* contactType_sorted =
-                (contact_t*)scratchPad.allocateTempVector("contactType_sorted", total_types_bytes);
-            bodyID_t* idA_sorted = (bodyID_t*)scratchPad.allocateTempVector("idA_sorted", total_ids_bytes);
-            bodyID_t* idB_sorted = (bodyID_t*)scratchPad.allocateTempVector("idB_sorted", total_ids_bytes);
-            notStupidBool_t* persistency_sorted =
-                (notStupidBool_t*)scratchPad.allocateTempVector("persistency_sorted", total_persistency_bytes);
-            // Pay attention to that it does leverage the fact that RadixSort is stable.
-            sortABTypePersistencyByA(total_idA, total_idB, total_types, total_persistency, idA_sorted, idB_sorted,
-                                     contactType_sorted, persistency_sorted, numTotalCnts, this_stream, scratchPad);
-
-            // std::cout << "Contacts before duplication check: " << std::endl;
-            // displayDeviceArray<bodyID_t>(idA_sorted, numTotalCnts);
-            // displayDeviceArray<bodyID_t>(idB_sorted, numTotalCnts);
-            // displayDeviceArray<contact_t>(contactType_sorted, numTotalCnts);
-            // displayDeviceArray<notStupidBool_t>(persistency_sorted, numTotalCnts);
-
-            scratchPad.finishUsingTempVector("total_idA");
-            scratchPad.finishUsingTempVector("total_idB");
-            scratchPad.finishUsingTempVector("total_types");
-            scratchPad.finishUsingTempVector("total_persistency");
-            scratchPad.finishUsingDualStruct("numPersistCnts");
-
-            removeDuplicateContacts(granData, idA_sorted, idB_sorted, contactType_sorted, persistency_sorted,
-                                    idPrimitiveA, idPrimitiveB, contactTypePrimitive, contactPersistency, true,
-                                    DEME_MAX(simParams->nSpheresGM, simParams->nTriGM), numTotalCnts, this_stream,
-                                    scratchPad);
-
-            scratchPad.finishUsingTempVector("contactType_sorted");
-            scratchPad.finishUsingTempVector("idA_sorted");
-            scratchPad.finishUsingTempVector("idB_sorted");
-            scratchPad.finishUsingTempVector("persistency_sorted");
 
             // Here, not sorted by type actually means sorted by idA
             primitiveContactArraysAreSortedByType = false;
@@ -1548,47 +1526,15 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
         // -----------------------------------------------------------------------------------------------------------
 
         if (solverFlags.meshUniversalContact && !solverFlags.hasPersistentContacts) {
-            // To remove duplicates, we sort by idA...
-            size_t numTotalCnts = *scratchPad.numPrimitiveContacts;
-            size_t total_ids_bytes = numTotalCnts * sizeof(bodyID_t);
-            size_t total_types_bytes = numTotalCnts * sizeof(contact_t);
-            size_t total_persistency_bytes = numTotalCnts * sizeof(notStupidBool_t);
-            contact_t* contactType_sorted =
-                (contact_t*)scratchPad.allocateTempVector("contactType_sorted", total_types_bytes);
-            bodyID_t* idA_sorted = (bodyID_t*)scratchPad.allocateTempVector("idA_sorted", total_ids_bytes);
-            bodyID_t* idB_sorted = (bodyID_t*)scratchPad.allocateTempVector("idB_sorted", total_ids_bytes);
-            notStupidBool_t* persistency_sorted =
-                (notStupidBool_t*)scratchPad.allocateTempVector("persistency_sorted", total_persistency_bytes);
-            // Pay attention to that it does leverage the fact that RadixSort is stable.
-            sortABTypePersistencyByA(granData->idPrimitiveA, granData->idPrimitiveB, granData->contactTypePrimitive,
-                                     granData->contactPersistency, idA_sorted, idB_sorted, contactType_sorted,
-                                     persistency_sorted, numTotalCnts, this_stream, scratchPad);
-            // std::cout << "Contacts before duplication check: " << std::endl;
-            // displayDeviceArray<bodyID_t>(idA_sorted, numTotalCnts);
-            // displayDeviceArray<bodyID_t>(idB_sorted, numTotalCnts);
-            // displayDeviceArray<contact_t>(contactType_sorted, numTotalCnts);
-
-            removeDuplicateContacts(granData, idA_sorted, idB_sorted, contactType_sorted, persistency_sorted,
-                                    idPrimitiveA, idPrimitiveB, contactTypePrimitive, contactPersistency, false,
-                                    DEME_MAX(simParams->nSpheresGM, simParams->nTriGM), numTotalCnts, this_stream,
-                                    scratchPad);
-            // std::cout << "Contacts after duplication check: " << std::endl;
-            // displayDeviceArray<bodyID_t>(granData->idPrimitiveA, *scratchPad.numPrimitiveContacts);
-            // displayDeviceArray<bodyID_t>(granData->idPrimitiveB, *scratchPad.numPrimitiveContacts);
-            // displayDeviceArray<contact_t>(granData->contactTypePrimitive, *scratchPad.numPrimitiveContacts);
-
-            scratchPad.finishUsingTempVector("contactType_sorted");
-            scratchPad.finishUsingTempVector("idA_sorted");
-            scratchPad.finishUsingTempVector("idB_sorted");
-            scratchPad.finishUsingTempVector("persistency_sorted");
+            const size_t numTotalCnts = *scratchPad.numPrimitiveContacts;
+            removeDuplicateContacts(granData, granData->idPrimitiveA, granData->idPrimitiveB,
+                                    granData->contactTypePrimitive, granData->contactPersistency, idPrimitiveA,
+                                    idPrimitiveB, contactTypePrimitive, contactPersistency, false, dedup_entity_limit,
+                                    numTotalCnts, this_stream, scratchPad);
 
             // Here, not sorted by type actually means sorted by idA
             primitiveContactArraysAreSortedByType = false;
         }
-        // std::cout << "Primitive contacts: " << std::endl;
-        // displayDeviceArray<bodyID_t>(granData->idPrimitiveA, *scratchPad.numPrimitiveContacts);
-        // displayDeviceArray<bodyID_t>(granData->idPrimitiveB, *scratchPad.numPrimitiveContacts);
-        // displayDeviceArray<contact_t>(granData->contactTypePrimitive, *scratchPad.numPrimitiveContacts);
 
         if (simParams->nCombinedOwners > 0 && !simParams->allowIntraCombinedOwnerContacts &&
             granData->ownerCombinedMaster != nullptr && *scratchPad.numPrimitiveContacts > 0) {
@@ -1606,65 +1552,15 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                 simParams->nAnalGM, simParams->nOwnerBodies);
             DEME_GPU_DEBUG_SYNC(this_stream);
 
-            scratchPad.allocateDualStruct("numCombinedKeptCnts");
-            cubDEMSum<notStupidBool_t, size_t>(keepFlags, scratchPad.getDualStructDevice("numCombinedKeptCnts"),
-                                               numTotalCnts, this_stream, scratchPad);
-            scratchPad.syncDualStructDeviceToHost("numCombinedKeptCnts");
-            const size_t numKept = *scratchPad.getDualStructHost("numCombinedKeptCnts");
-
-            if (numKept < numTotalCnts) {
-                const size_t alloc_kept = DEME_MAX((size_t)1, numKept);
-                const size_t ids_bytes = alloc_kept * sizeof(bodyID_t);
-                const size_t type_bytes = alloc_kept * sizeof(contact_t);
-                const size_t persist_bytes = alloc_kept * sizeof(notStupidBool_t);
-                bodyID_t* keptA = (bodyID_t*)scratchPad.allocateTempVector("combined_kept_idA", ids_bytes);
-                bodyID_t* keptB = (bodyID_t*)scratchPad.allocateTempVector("combined_kept_idB", ids_bytes);
-                contact_t* keptType = (contact_t*)scratchPad.allocateTempVector("combined_kept_type", type_bytes);
-                notStupidBool_t* keptPersist =
-                    (notStupidBool_t*)scratchPad.allocateTempVector("combined_kept_persist", persist_bytes);
-
-                cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(granData->idPrimitiveA, keptA, keepFlags,
-                                                               scratchPad.getDualStructDevice("numCombinedKeptCnts"),
-                                                               numTotalCnts, this_stream, scratchPad);
-                cubDEMSelectFlagged<bodyID_t, notStupidBool_t>(granData->idPrimitiveB, keptB, keepFlags,
-                                                               scratchPad.getDualStructDevice("numCombinedKeptCnts"),
-                                                               numTotalCnts, this_stream, scratchPad);
-                cubDEMSelectFlagged<contact_t, notStupidBool_t>(granData->contactTypePrimitive, keptType, keepFlags,
-                                                                scratchPad.getDualStructDevice("numCombinedKeptCnts"),
-                                                                numTotalCnts, this_stream, scratchPad);
-                cubDEMSelectFlagged<notStupidBool_t, notStupidBool_t>(
-                    granData->contactPersistency, keptPersist, keepFlags,
-                    scratchPad.getDualStructDevice("numCombinedKeptCnts"), numTotalCnts, this_stream, scratchPad);
-
-                if (numKept > 0) {
-                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->idPrimitiveA, keptA, ids_bytes,
-                                                        cudaMemcpyDeviceToDevice, this_stream),
-                                        this_stream);
-                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->idPrimitiveB, keptB, ids_bytes,
-                                                        cudaMemcpyDeviceToDevice, this_stream),
-                                        this_stream);
-                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactTypePrimitive, keptType, type_bytes,
-                                                        cudaMemcpyDeviceToDevice, this_stream),
-                                        this_stream);
-                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactPersistency, keptPersist, persist_bytes,
-                                                        cudaMemcpyDeviceToDevice, this_stream),
-                                        this_stream);
-                }
-
-                scratchPad.finishUsingTempVector("combined_kept_idA");
-                scratchPad.finishUsingTempVector("combined_kept_idB");
-                scratchPad.finishUsingTempVector("combined_kept_type");
-                scratchPad.finishUsingTempVector("combined_kept_persist");
-                *scratchPad.numPrimitiveContacts = numKept;
-            }
-
-            scratchPad.finishUsingDualStruct("numCombinedKeptCnts");
+            compactPrimitiveContactsInPlace(granData, keepFlags, numTotalCnts, this_stream, scratchPad);
             scratchPad.finishUsingTempVector("combined_keep_flags");
         }
 
-        // Defensive cleanup: this is normally a no-op because raw CD sentinels were compacted above. Keep it here so
-        // stale previous arrays or future filters cannot reintroduce NOT_A_CONTACT into patch-level grouping.
-        removeNullPrimitiveContacts(granData, this_stream, scratchPad);
+        // Defensive cleanup: raw CD sentinels were already compacted above; only persistent-contact carryover can
+        // reintroduce entries from previous arrays between the first compaction and patch-level grouping.
+        if (solverFlags.hasPersistentContacts) {
+            removeNullPrimitiveContacts(granData, this_stream, scratchPad);
+        }
 
         // -----------------------------------------------------------------------------------------------------------
         // We need to now do some sanity checks. If primitive contacts are already sorted by idA, we just use them (they
@@ -1845,6 +1741,10 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     size_t persistency_arr_bytes = numTotalCnts * sizeof(notStupidBool_t);
                     notStupidBool_t* contactPersistency_sorted = (notStupidBool_t*)scratchPad.allocateTempVector(
                         "contactPersistency_sorted", persistency_arr_bytes);
+                    contactPairs_t* seg_idx = (contactPairs_t*)scratchPad.allocateTempVector(
+                        "simple_seg_idx", numTotalCnts * sizeof(contactPairs_t));
+                    contactPairs_t* seg_idx_sorted = (contactPairs_t*)scratchPad.allocateTempVector(
+                        "simple_seg_idx_sorted", numTotalCnts * sizeof(contactPairs_t));
 
                     size_t max_unique_per_segment = numTotalCnts;
                     patchIDPair_t* unique_patch_pairs = (patchIDPair_t*)scratchPad.allocateTempVector(
@@ -1869,24 +1769,23 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                             continue;
                         }
 
-                        cubDEMSortByKeys<patchIDPair_t, bodyID_t>(
-                            contactPatchPairs + prim_offset, patchPairs_sorted + prim_offset,
-                            granData->idPrimitiveA + prim_offset, idA_sorted + prim_offset, count, this_stream,
-                            scratchPad);
-
-                        cubDEMSortByKeys<patchIDPair_t, bodyID_t>(
-                            contactPatchPairs + prim_offset, patchPairs_sorted + prim_offset,
-                            granData->idPrimitiveB + prim_offset, idB_sorted + prim_offset, count, this_stream,
-                            scratchPad);
-
-                        cubDEMSortByKeys<patchIDPair_t, contact_t>(
-                            contactPatchPairs + prim_offset, patchPairs_sorted + prim_offset,
-                            granData->contactTypePrimitive + prim_offset, contactType_sorted + prim_offset, count,
-                            this_stream, scratchPad);
-                        cubDEMSortByKeys<patchIDPair_t, notStupidBool_t>(
-                            contactPatchPairs + prim_offset, patchPairs_sorted + prim_offset,
-                            granData->contactPersistency + prim_offset, contactPersistency_sorted + prim_offset, count,
-                            this_stream, scratchPad);
+                        // Sort once by patchIDPair_t into a permutation index, then gather all primitive arrays in one
+                        // fused pass (replaces 4 separate 64-bit radix sorts per contact-type segment).
+                        const size_t blocks_seg =
+                            (count + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
+                        lineNumbers<<<dim3(blocks_seg), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(seg_idx,
+                                                                                                            count);
+                        DEME_GPU_DEBUG_SYNC(this_stream);
+                        cubDEMSortByKeys<patchIDPair_t, contactPairs_t>(
+                            contactPatchPairs + prim_offset, patchPairs_sorted + prim_offset, seg_idx, seg_idx_sorted,
+                            count, this_stream, scratchPad);
+                        gatherPrimitiveContactsByIndex<<<dim3(blocks_seg), dim3(DEME_MAX_THREADS_PER_BLOCK), 0,
+                                                         this_stream>>>(
+                            granData->idPrimitiveA + prim_offset, granData->idPrimitiveB + prim_offset, nullptr,
+                            granData->contactPersistency + prim_offset, nullptr, seg_idx_sorted,
+                            idA_sorted + prim_offset, idB_sorted + prim_offset, contactType_sorted + prim_offset,
+                            contactPersistency_sorted + prim_offset, nullptr, thisType, count);
+                        DEME_GPU_DEBUG_SYNC(this_stream);
 
                         cubDEMRunLengthEncode<patchIDPair_t, contactPairs_t>(
                             patchPairs_sorted + prim_offset, unique_patch_pairs, patch_pair_counts,
@@ -1960,15 +1859,25 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     scratchPad.finishUsingTempVector("patch_pair_counts");
                     scratchPad.finishUsingDualStruct("numUniquePatchPairs");
 
-                    DEME_GPU_CALL(cudaMemcpy(granData->idPrimitiveA, idA_sorted, numTotalCnts * sizeof(bodyID_t),
-                                             cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(cudaMemcpy(granData->idPrimitiveB, idB_sorted, numTotalCnts * sizeof(bodyID_t),
-                                             cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(cudaMemcpy(granData->contactTypePrimitive, contactType_sorted,
-                                             numTotalCnts * sizeof(contact_t), cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(cudaMemcpy(granData->contactPersistency, contactPersistency_sorted,
-                                             numTotalCnts * sizeof(notStupidBool_t), cudaMemcpyDeviceToDevice));
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->idPrimitiveA, idA_sorted,
+                                                        numTotalCnts * sizeof(bodyID_t), cudaMemcpyDeviceToDevice,
+                                                        this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->idPrimitiveB, idB_sorted,
+                                                        numTotalCnts * sizeof(bodyID_t), cudaMemcpyDeviceToDevice,
+                                                        this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactTypePrimitive, contactType_sorted,
+                                                        numTotalCnts * sizeof(contact_t), cudaMemcpyDeviceToDevice,
+                                                        this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactPersistency, contactPersistency_sorted,
+                                                        numTotalCnts * sizeof(notStupidBool_t),
+                                                        cudaMemcpyDeviceToDevice, this_stream),
+                                        this_stream);
 
+                    scratchPad.finishUsingTempVector("simple_seg_idx");
+                    scratchPad.finishUsingTempVector("simple_seg_idx_sorted");
                     scratchPad.finishUsingTempVector("patchPairs_sorted");
                     scratchPad.finishUsingTempVector("idA_sorted");
                     scratchPad.finishUsingTempVector("idB_sorted");
@@ -2017,8 +1926,6 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     (contact_t*)scratchPad.allocateTempVector("contactType_sorted", type_arr_bytes);
                 notStupidBool_t* contactPersistency_sorted = (notStupidBool_t*)scratchPad.allocateTempVector(
                     "contactPersistency_sorted", total_persistency_bytes);
-                contactPairs_t* type_indices =
-                    (contactPairs_t*)scratchPad.allocateTempVector("contactTypeIndices", idx_arr_bytes);
                 contactPairs_t* type_indices_sorted =
                     (contactPairs_t*)scratchPad.allocateTempVector("contactTypeIndices_sorted", idx_arr_bytes);
 
@@ -2035,139 +1942,46 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     DEME_GPU_DEBUG_SYNC(this_stream);
                 }
 
-                // Sort by patch-pair first, then gather arrays into patch-pair order.
+                // Sort by patch-pair first, then compose directly into a stable 8-bit radix sort by contact type.
+                // Because CUB DeviceRadixSort is stable, each resulting type segment is already sorted by patch pair
+                // (preserving input order for ties), eliminating intermediate gathers and redundant per-segment sorts.
                 cubDEMSortByKeys<patchIDPair_t, contactPairs_t>(contactPatchPairs, patchPairs_sorted, sort_indices,
                                                                 sort_indices_sorted, numTotalCnts, this_stream,
                                                                 scratchPad);
 
                 if (blocks_needed_for_patch_ids > 0) {
-                    gatherByIndex<bodyID_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            granData->idPrimitiveA, idA_sorted, sort_indices_sorted, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
-                    gatherByIndex<bodyID_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            granData->idPrimitiveB, idB_sorted, sort_indices_sorted, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
                     gatherByIndex<contact_t>
                         <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
                             granData->contactTypePrimitive, contactType_sorted, sort_indices_sorted, numTotalCnts);
                     DEME_GPU_DEBUG_SYNC(this_stream);
-                    gatherByIndex<notStupidBool_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            granData->contactPersistency, contactPersistency_sorted, sort_indices_sorted, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
                 }
 
-                if (blocks_needed_for_patch_ids > 0) {
-                    lineNumbers<<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0,
-                                  this_stream>>>(type_indices, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
-                }
-
-                // Stable sort by contact type to preserve patch-pair order within each type segment.
+                // Stable sort by contact type carrying sort_indices_sorted directly to form the composed permutation.
                 cubDEMSortByKeys<contact_t, contactPairs_t>(contactType_sorted, granData->contactTypePrimitive,
-                                                            type_indices, type_indices_sorted, numTotalCnts,
+                                                            sort_indices_sorted, type_indices_sorted, numTotalCnts,
                                                             this_stream, scratchPad);
 
                 if (blocks_needed_for_patch_ids > 0) {
-                    gatherByIndex<bodyID_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            idA_sorted, granData->idPrimitiveA, type_indices_sorted, numTotalCnts);
+                    gatherPrimitiveContactsByIndex<<<dim3(blocks_needed_for_patch_ids),
+                                                     dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                        granData->idPrimitiveA, granData->idPrimitiveB, nullptr, granData->contactPersistency,
+                        contactPatchPairs, type_indices_sorted, idA_sorted, idB_sorted, nullptr,
+                        contactPersistency_sorted, patchPairs_sorted, NOT_A_CONTACT, numTotalCnts);
                     DEME_GPU_DEBUG_SYNC(this_stream);
-                    gatherByIndex<bodyID_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            idB_sorted, granData->idPrimitiveB, type_indices_sorted, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
-                    gatherByIndex<notStupidBool_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            contactPersistency_sorted, granData->contactPersistency, type_indices_sorted, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
-                    gatherByIndex<patchIDPair_t>
-                        <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            patchPairs_sorted, contactPatchPairs, type_indices_sorted, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
+
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->idPrimitiveA, idA_sorted, total_ids_bytes,
+                                                        cudaMemcpyDeviceToDevice, this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->idPrimitiveB, idB_sorted, total_ids_bytes,
+                                                        cudaMemcpyDeviceToDevice, this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(granData->contactPersistency, contactPersistency_sorted,
+                                                        total_persistency_bytes, cudaMemcpyDeviceToDevice, this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(contactPatchPairs, patchPairs_sorted, patch_arr_bytes,
+                                                        cudaMemcpyDeviceToDevice, this_stream),
+                                        this_stream);
                 }
-
-                // Preserve the RefBranch invariant that primitive contacts are sorted by patch pair within each
-                // physical contact type segment before patch grouping. The flooded path builds extra island labels on
-                // top of these base groups, but dT still assumes each type segment has dense, ordered patch-contact
-                // IDs.
-                const size_t segment_type_buf_len = DEME_MAX((size_t)1, numTotalCnts);
-                contact_t* segment_unique_types = (contact_t*)scratchPad.allocateTempVector(
-                    "segment_unique_types", segment_type_buf_len * sizeof(contact_t));
-                contactPairs_t* segment_type_counts = (contactPairs_t*)scratchPad.allocateTempVector(
-                    "segment_type_counts", segment_type_buf_len * sizeof(contactPairs_t));
-                scratchPad.allocateDualStruct("numSegmentTypes");
-                cubDEMRunLengthEncode<contact_t, contactPairs_t>(
-                    granData->contactTypePrimitive, segment_unique_types, segment_type_counts,
-                    scratchPad.getDualStructDevice("numSegmentTypes"), numTotalCnts, this_stream, scratchPad);
-                scratchPad.syncDualStructDeviceToHost("numSegmentTypes");
-                size_t numSegmentTypes = *scratchPad.getDualStructHost("numSegmentTypes");
-                if (numSegmentTypes > 0) {
-                    contactPairs_t* host_segment_counts = new contactPairs_t[numSegmentTypes];
-                    DEME_GPU_CALL(cudaMemcpy(host_segment_counts, segment_type_counts,
-                                             numSegmentTypes * sizeof(contactPairs_t), cudaMemcpyDeviceToHost));
-
-                    contactPairs_t segmentOffset = 0;
-                    for (size_t seg = 0; seg < numSegmentTypes; seg++) {
-                        contactPairs_t segCount = host_segment_counts[seg];
-                        if (segCount == 0) {
-                            continue;
-                        }
-                        size_t blocks_needed_for_segment =
-                            (segCount + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-                        if (blocks_needed_for_segment > 0) {
-                            lineNumbers<<<dim3(blocks_needed_for_segment), dim3(DEME_MAX_THREADS_PER_BLOCK), 0,
-                                          this_stream>>>(sort_indices + segmentOffset, segCount);
-                            DEME_GPU_DEBUG_SYNC(this_stream);
-                        }
-                        cubDEMSortByKeys<patchIDPair_t, contactPairs_t>(
-                            contactPatchPairs + segmentOffset, patchPairs_sorted + segmentOffset,
-                            sort_indices + segmentOffset, sort_indices_sorted + segmentOffset, segCount, this_stream,
-                            scratchPad);
-                        if (blocks_needed_for_segment > 0) {
-                            gatherByIndex<bodyID_t>
-                                <<<dim3(blocks_needed_for_segment), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                    granData->idPrimitiveA + segmentOffset, idA_sorted + segmentOffset,
-                                    sort_indices_sorted + segmentOffset, segCount);
-                            DEME_GPU_DEBUG_SYNC(this_stream);
-                            gatherByIndex<bodyID_t>
-                                <<<dim3(blocks_needed_for_segment), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                    granData->idPrimitiveB + segmentOffset, idB_sorted + segmentOffset,
-                                    sort_indices_sorted + segmentOffset, segCount);
-                            DEME_GPU_DEBUG_SYNC(this_stream);
-                            gatherByIndex<contact_t>
-                                <<<dim3(blocks_needed_for_segment), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                    granData->contactTypePrimitive + segmentOffset, contactType_sorted + segmentOffset,
-                                    sort_indices_sorted + segmentOffset, segCount);
-                            DEME_GPU_DEBUG_SYNC(this_stream);
-                            gatherByIndex<notStupidBool_t>
-                                <<<dim3(blocks_needed_for_segment), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                    granData->contactPersistency + segmentOffset,
-                                    contactPersistency_sorted + segmentOffset, sort_indices_sorted + segmentOffset,
-                                    segCount);
-                            DEME_GPU_DEBUG_SYNC(this_stream);
-                        }
-                        segmentOffset += segCount;
-                    }
-
-                    DEME_GPU_CALL(
-                        cudaMemcpy(granData->idPrimitiveA, idA_sorted, total_ids_bytes, cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(
-                        cudaMemcpy(granData->idPrimitiveB, idB_sorted, total_ids_bytes, cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(cudaMemcpy(granData->contactTypePrimitive, contactType_sorted, type_arr_bytes,
-                                             cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(cudaMemcpy(granData->contactPersistency, contactPersistency_sorted,
-                                             total_persistency_bytes, cudaMemcpyDeviceToDevice));
-                    DEME_GPU_CALL(
-                        cudaMemcpy(contactPatchPairs, patchPairs_sorted, patch_arr_bytes, cudaMemcpyDeviceToDevice));
-
-                    delete[] host_segment_counts;
-                }
-                scratchPad.finishUsingTempVector("segment_unique_types");
-                scratchPad.finishUsingTempVector("segment_type_counts");
-                scratchPad.finishUsingDualStruct("numSegmentTypes");
 
                 primitiveContactArraysAreSortedByType = true;
 
@@ -2194,42 +2008,32 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                 cubDEMInclusiveScan<contactPairs_t, contactPairs_t>(isNewGroup, groupIndex, numTotalCnts, this_stream,
                                                                     scratchPad);
 
-                // Flip the first element to 1 so it can be used for selection flags.
-                setFirstFlagToOne<<<1, 1, 0, this_stream>>>(isNewGroup, numTotalCnts);
-                DEME_GPU_DEBUG_SYNC(this_stream);
-
-                scratchPad.allocateDualStruct("numUniqueGroups");
-                cubDEMSum<contactPairs_t, size_t>(isNewGroup, scratchPad.getDualStructDevice("numUniqueGroups"),
-                                                  numTotalCnts, this_stream, scratchPad);
-                scratchPad.syncDualStructDeviceToHost("numUniqueGroups");
-                size_t numGroups = *scratchPad.getDualStructHost("numUniqueGroups");
+                contactPairs_t lastGroupIdx = 0;
+                DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(&lastGroupIdx, groupIndex + (numTotalCnts - 1),
+                                                    sizeof(contactPairs_t), cudaMemcpyDeviceToHost, this_stream),
+                                    this_stream);
+                DEME_GPU_CALL(cudaStreamSynchronize(this_stream));
+                const size_t numGroups = static_cast<size_t>(lastGroupIdx) + 1;
 
                 // This branch is already under useSimplePatchCombination == false. Keep the flooding path explicit
                 // here so the simple-mode patch identity rules above remain the only simple path in the code.
                 {
                     // ---- BEGIN ISLAND-FLOODING CORE ----
                     contact_t* groupContactTypes = nullptr;
-                    if (numGroups > 0) {
-                        groupContactTypes = (contact_t*)scratchPad.allocateTempVector("groupContactTypes",
-                                                                                      numGroups * sizeof(contact_t));
-                        cubDEMSelectFlagged<contact_t, contactPairs_t>(
-                            granData->contactTypePrimitive, groupContactTypes, isNewGroup,
-                            scratchPad.getDualStructDevice("numUniqueGroups"), numTotalCnts, this_stream, scratchPad);
-                    }
-
                     bodyID_t* groupPrimA = nullptr;
                     bodyID_t* groupPrimB = nullptr;
                     if (numGroups > 0) {
+                        groupContactTypes = (contact_t*)scratchPad.allocateTempVector("groupContactTypes",
+                                                                                      numGroups * sizeof(contact_t));
                         groupPrimA =
                             (bodyID_t*)scratchPad.allocateTempVector("groupPrimA", numGroups * sizeof(bodyID_t));
                         groupPrimB =
                             (bodyID_t*)scratchPad.allocateTempVector("groupPrimB", numGroups * sizeof(bodyID_t));
-                        cubDEMSelectFlagged<bodyID_t, contactPairs_t>(granData->idPrimitiveA, groupPrimA, isNewGroup,
-                                                                      scratchPad.getDualStructDevice("numUniqueGroups"),
-                                                                      numTotalCnts, this_stream, scratchPad);
-                        cubDEMSelectFlagged<bodyID_t, contactPairs_t>(granData->idPrimitiveB, groupPrimB, isNewGroup,
-                                                                      scratchPad.getDualStructDevice("numUniqueGroups"),
-                                                                      numTotalCnts, this_stream, scratchPad);
+                        scatterGroupRepresentatives<<<dim3(blocks_needed_for_mark), dim3(DEME_MAX_THREADS_PER_BLOCK), 0,
+                                                      this_stream>>>(
+                            granData->contactTypePrimitive, granData->idPrimitiveA, granData->idPrimitiveB, isNewGroup,
+                            groupIndex, groupContactTypes, groupPrimA, groupPrimB, numTotalCnts);
+                        DEME_GPU_DEBUG_SYNC(this_stream);
                     }
 
                     contactPairs_t* groupUniqueCountA = (contactPairs_t*)scratchPad.allocateTempVector(
@@ -2586,36 +2390,17 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                                                                island_sort_indices_sorted, island_sort_indices,
                                                                numTotalCnts, this_stream, scratchPad);
 
-                    if (blocks_needed_for_patch_ids > 0) {
-                        gatherByIndex<bodyID_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                granData->idPrimitiveA, idA_sorted, island_sort_indices, numTotalCnts);
-                        DEME_GPU_DEBUG_SYNC(this_stream);
-                        gatherByIndex<bodyID_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                granData->idPrimitiveB, idB_sorted, island_sort_indices, numTotalCnts);
-                        DEME_GPU_DEBUG_SYNC(this_stream);
-                        gatherByIndex<contact_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                granData->contactTypePrimitive, contactType_sorted, island_sort_indices, numTotalCnts);
-                        DEME_GPU_DEBUG_SYNC(this_stream);
-                        gatherByIndex<notStupidBool_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                granData->contactPersistency, contactPersistency_sorted, island_sort_indices,
-                                numTotalCnts);
-                        DEME_GPU_DEBUG_SYNC(this_stream);
-                        gatherByIndex<patchIDPair_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                contactPatchPairs, patchPairs_sorted, island_sort_indices, numTotalCnts);
-                        DEME_GPU_DEBUG_SYNC(this_stream);
-                    }
-
                     bodyID_t* contactIslandLabel_sorted = (bodyID_t*)scratchPad.allocateTempVector(
                         "contactIslandLabel_sorted", numTotalCnts * sizeof(bodyID_t));
+                    uint64_t* islandKeyLo_sorted_by_hi = (uint64_t*)scratchPad.allocateTempVector(
+                        "islandKeyLo_sorted_by_hi", numTotalCnts * sizeof(uint64_t));
                     if (blocks_needed_for_patch_ids > 0) {
-                        gatherByIndex<bodyID_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                contactIslandLabel, contactIslandLabel_sorted, island_sort_indices, numTotalCnts);
+                        gatherIslandSortedContacts<<<dim3(blocks_needed_for_patch_ids),
+                                                     dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                            granData->idPrimitiveA, granData->idPrimitiveB, granData->contactTypePrimitive,
+                            granData->contactPersistency, contactPatchPairs, contactIslandLabel, islandKeyLo,
+                            island_sort_indices, idA_sorted, idB_sorted, contactType_sorted, contactPersistency_sorted,
+                            patchPairs_sorted, contactIslandLabel_sorted, islandKeyLo_sorted_by_hi, numTotalCnts);
                         DEME_GPU_DEBUG_SYNC(this_stream);
                     }
 
@@ -2638,29 +2423,22 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     contactPairs_t* isNewIslandGroup = (contactPairs_t*)scratchPad.allocateTempVector(
                         "isNewIslandGroup", numTotalCnts * sizeof(contactPairs_t));
                     if (blocks_needed_for_patch_ids > 0) {
-                        uint64_t* islandKeyLo_sorted_by_hi = (uint64_t*)scratchPad.allocateTempVector(
-                            "islandKeyLo_sorted_by_hi", numTotalCnts * sizeof(uint64_t));
-                        gatherByIndex<uint64_t>
-                            <<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                                islandKeyLo, islandKeyLo_sorted_by_hi, island_sort_indices, numTotalCnts);
-                        DEME_GPU_DEBUG_SYNC(this_stream);
                         markNewCompositeGroups64<<<dim3(blocks_needed_for_patch_ids), dim3(DEME_MAX_THREADS_PER_BLOCK),
                                                    0, this_stream>>>(islandKeyHi_sorted, islandKeyLo_sorted_by_hi,
                                                                      isNewIslandGroup, numTotalCnts);
                         DEME_GPU_DEBUG_SYNC(this_stream);
-                        scratchPad.finishUsingTempVector("islandKeyLo_sorted_by_hi");
                     }
+                    scratchPad.finishUsingTempVector("islandKeyLo_sorted_by_hi");
+
                     cubDEMInclusiveScan<contactPairs_t, contactPairs_t>(isNewIslandGroup, granData->geomToPatchMap,
                                                                         numTotalCnts, this_stream, scratchPad);
-                    setFirstFlagToOne<<<1, 1, 0, this_stream>>>(isNewIslandGroup, numTotalCnts);
-                    DEME_GPU_DEBUG_SYNC(this_stream);
 
-                    scratchPad.allocateDualStruct("numUniqueIslands");
-                    cubDEMSum<contactPairs_t, size_t>(isNewIslandGroup,
-                                                      scratchPad.getDualStructDevice("numUniqueIslands"), numTotalCnts,
-                                                      this_stream, scratchPad);
-                    scratchPad.syncDualStructDeviceToHost("numUniqueIslands");
-                    size_t numUniqueIslands = *scratchPad.getDualStructHost("numUniqueIslands");
+                    contactPairs_t lastIslandIdx = 0;
+                    DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(&lastIslandIdx, granData->geomToPatchMap + (numTotalCnts - 1),
+                                                        sizeof(contactPairs_t), cudaMemcpyDeviceToHost, this_stream),
+                                        this_stream);
+                    DEME_GPU_CALL(cudaStreamSynchronize(this_stream));
+                    const size_t numUniqueIslands = static_cast<size_t>(lastIslandIdx) + 1;
 
                     if (numUniqueIslands > idPatchA.size()) {
                         DEME_DUAL_ARRAY_RESIZE_NOVAL(idPatchA, numUniqueIslands);
@@ -2670,24 +2448,12 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                         granData.toDevice();
                     }
 
-                    patchIDPair_t* unique_patch_pairs = nullptr;
                     if (numUniqueIslands > 0) {
-                        unique_patch_pairs = (patchIDPair_t*)scratchPad.allocateTempVector(
-                            "unique_patch_pairs", numUniqueIslands * sizeof(patchIDPair_t));
-                        cubDEMSelectFlagged<patchIDPair_t, contactPairs_t>(
-                            contactPatchPairs, unique_patch_pairs, isNewIslandGroup,
-                            scratchPad.getDualStructDevice("numUniqueIslands"), numTotalCnts, this_stream, scratchPad);
-                        cubDEMSelectFlagged<contact_t, contactPairs_t>(
-                            granData->contactTypePrimitive, granData->contactTypePatch, isNewIslandGroup,
-                            scratchPad.getDualStructDevice("numUniqueIslands"), numTotalCnts, this_stream, scratchPad);
-                        cubDEMSelectFlagged<bodyID_t, contactPairs_t>(
-                            contactIslandLabel_sorted, contactPatchIsland.data(), isNewIslandGroup,
-                            scratchPad.getDualStructDevice("numUniqueIslands"), numTotalCnts, this_stream, scratchPad);
-                        size_t blocks_needed_for_decode =
-                            (numUniqueIslands + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-                        decodePatchPairsToSeparateArrays<<<dim3(blocks_needed_for_decode),
-                                                           dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
-                            unique_patch_pairs, granData->idPatchA, granData->idPatchB, numUniqueIslands);
+                        scatterIslandPatchRepresentatives<<<dim3(blocks_needed_for_patch_ids),
+                                                            dim3(DEME_MAX_THREADS_PER_BLOCK), 0, this_stream>>>(
+                            contactPatchPairs, granData->contactTypePrimitive, contactIslandLabel_sorted,
+                            isNewIslandGroup, granData->geomToPatchMap, granData->idPatchA, granData->idPatchB,
+                            granData->contactTypePatch, contactPatchIsland.data(), numTotalCnts);
                         DEME_GPU_DEBUG_SYNC(this_stream);
                     }
 
@@ -2747,9 +2513,6 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                         scratchPad.finishUsingDualStruct("numUniqueTypes");
                     }
 
-                    if (unique_patch_pairs) {
-                        scratchPad.finishUsingTempVector("unique_patch_pairs");
-                    }
                     scratchPad.finishUsingTempVector("contactIslandLabel_sorted");
                     if (groupContactTypes) {
                         scratchPad.finishUsingTempVector("groupContactTypes");
@@ -2794,13 +2557,11 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                     scratchPad.finishUsingTempVector("islandSortIndices");
                     scratchPad.finishUsingTempVector("islandSortIndices_sorted");
                     scratchPad.finishUsingTempVector("isNewIslandGroup");
-                    scratchPad.finishUsingDualStruct("numUniqueIslands");
                     // ---- END ISLAND-FLOODING CORE ----
                 }
 
                 scratchPad.finishUsingTempVector("groupIndex");
                 scratchPad.finishUsingTempVector("isNewGroup");
-                scratchPad.finishUsingDualStruct("numUniqueGroups");
                 scratchPad.finishUsingTempVector("contactPatchPairs");
                 scratchPad.finishUsingTempVector("patchPairs_sorted");
                 scratchPad.finishUsingTempVector("contactSortIndices");
@@ -2809,7 +2570,6 @@ void contactDetection(std::shared_ptr<JitHelper::CachedProgram>& bin_sphere_kern
                 scratchPad.finishUsingTempVector("idB_sorted");
                 scratchPad.finishUsingTempVector("contactType_sorted");
                 scratchPad.finishUsingTempVector("contactPersistency_sorted");
-                scratchPad.finishUsingTempVector("contactTypeIndices");
                 scratchPad.finishUsingTempVector("contactTypeIndices_sorted");
 
                 // ===============================================================================================
@@ -3125,6 +2885,177 @@ void overwritePrevContactArrays(DualStruct<DEMDataKT>& kT_data,
     scratchPad.numPrevContacts.toDevice();
     scratchPad.numPrevSpheres.toDevice();
     scratchPad.numPrevTriangles.toDevice();
+}
+
+void testDeduplicatePrimitiveContacts(const std::vector<bodyID_t>& inA,
+                                      const std::vector<bodyID_t>& inB,
+                                      const std::vector<contact_t>& inType,
+                                      const std::vector<notStupidBool_t>& inPersist,
+                                      bool process_persistency,
+                                      size_t safe_entity_count,
+                                      bool force_fallback,
+                                      bool aliased_io,
+                                      std::vector<bodyID_t>& outA,
+                                      std::vector<bodyID_t>& outB,
+                                      std::vector<contact_t>& outType,
+                                      std::vector<notStupidBool_t>& outPersist,
+                                      bool& used_packed_path) {
+    const size_t n = inA.size();
+    cudaStream_t stream = nullptr;
+    DEME_GPU_CALL(cudaStreamCreate(&stream));
+
+    size_t host_bytes = 0, dev_bytes = 0;
+    DEMSolverScratchData scratchPad(&host_bytes, &dev_bytes);
+    DualStruct<DEMDataKT> granData(DEMDataKT{});
+    DualArray<bodyID_t> idPrimitiveA(&host_bytes, &dev_bytes);
+    DualArray<bodyID_t> idPrimitiveB(&host_bytes, &dev_bytes);
+    DualArray<contact_t> contactTypePrimitive(&host_bytes, &dev_bytes);
+    DualArray<notStupidBool_t> contactPersistency(&host_bytes, &dev_bytes);
+
+    idPrimitiveA.bindDevicePointer(&(granData->idPrimitiveA));
+    idPrimitiveB.bindDevicePointer(&(granData->idPrimitiveB));
+    contactTypePrimitive.bindDevicePointer(&(granData->contactTypePrimitive));
+    contactPersistency.bindDevicePointer(&(granData->contactPersistency));
+
+    const size_t alloc_n = aliased_io ? std::max<size_t>(1, n) : 1;
+    idPrimitiveA.resize(alloc_n, 0);
+    idPrimitiveB.resize(alloc_n, 0);
+    contactTypePrimitive.resize(alloc_n, NOT_A_CONTACT);
+    contactPersistency.resize(alloc_n, CONTACT_NOT_PERSISTENT);
+    granData.toDevice();
+
+    bodyID_t* srcA = nullptr;
+    bodyID_t* srcB = nullptr;
+    contact_t* srcType = nullptr;
+    notStupidBool_t* srcPersist = nullptr;
+    if (aliased_io) {
+        for (size_t i = 0; i < n; ++i) {
+            idPrimitiveA[i] = inA[i];
+            idPrimitiveB[i] = inB[i];
+            contactTypePrimitive[i] = inType[i];
+            contactPersistency[i] = inPersist[i];
+        }
+        idPrimitiveA.toDevice();
+        idPrimitiveB.toDevice();
+        contactTypePrimitive.toDevice();
+        contactPersistency.toDevice();
+        srcA = granData->idPrimitiveA;
+        srcB = granData->idPrimitiveB;
+        srcType = granData->contactTypePrimitive;
+        srcPersist = granData->contactPersistency;
+    } else if (n > 0) {
+        srcA = (bodyID_t*)scratchPad.allocateTempVector("unit_srcA", n * sizeof(bodyID_t));
+        srcB = (bodyID_t*)scratchPad.allocateTempVector("unit_srcB", n * sizeof(bodyID_t));
+        srcType = (contact_t*)scratchPad.allocateTempVector("unit_srcType", n * sizeof(contact_t));
+        srcPersist = (notStupidBool_t*)scratchPad.allocateTempVector("unit_srcPersist", n * sizeof(notStupidBool_t));
+        DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(srcA, inA.data(), n * sizeof(bodyID_t), cudaMemcpyHostToDevice, stream),
+                            stream);
+        DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(srcB, inB.data(), n * sizeof(bodyID_t), cudaMemcpyHostToDevice, stream),
+                            stream);
+        DEME_GPU_CALL_ASYNC(cudaMemcpyAsync(srcType, inType.data(), n * sizeof(contact_t), cudaMemcpyHostToDevice, stream),
+                            stream);
+        DEME_GPU_CALL_ASYNC(
+            cudaMemcpyAsync(srcPersist, inPersist.data(), n * sizeof(notStupidBool_t), cudaMemcpyHostToDevice, stream),
+            stream);
+    }
+
+    *scratchPad.numPrimitiveContacts = n;
+    used_packed_path = false;
+    removeDuplicateContacts(granData, srcA, srcB, srcType, srcPersist, idPrimitiveA, idPrimitiveB, contactTypePrimitive,
+                            contactPersistency, process_persistency, safe_entity_count, n, stream, scratchPad,
+                            force_fallback, &used_packed_path);
+    DEME_GPU_CALL(cudaStreamSynchronize(stream));
+
+    const size_t n_out = *scratchPad.numPrimitiveContacts;
+    idPrimitiveA.toHost();
+    idPrimitiveB.toHost();
+    contactTypePrimitive.toHost();
+    contactPersistency.toHost();
+
+    outA.resize(n_out);
+    outB.resize(n_out);
+    outType.resize(n_out);
+    outPersist.resize(n_out);
+    for (size_t i = 0; i < n_out; ++i) {
+        outA[i] = idPrimitiveA[i];
+        outB[i] = idPrimitiveB[i];
+        outType[i] = contactTypePrimitive[i];
+        outPersist[i] = contactPersistency[i];
+    }
+
+    if (!aliased_io && n > 0) {
+        scratchPad.finishUsingTempVector("unit_srcA");
+        scratchPad.finishUsingTempVector("unit_srcB");
+        scratchPad.finishUsingTempVector("unit_srcType");
+        scratchPad.finishUsingTempVector("unit_srcPersist");
+    }
+    DEME_GPU_CALL(cudaStreamDestroy(stream));
+}
+
+void testCompactNullPrimitiveContacts(const std::vector<bodyID_t>& inA,
+                                      const std::vector<bodyID_t>& inB,
+                                      const std::vector<contact_t>& inType,
+                                      const std::vector<notStupidBool_t>& inPersist,
+                                      std::vector<bodyID_t>& outA,
+                                      std::vector<bodyID_t>& outB,
+                                      std::vector<contact_t>& outType,
+                                      std::vector<notStupidBool_t>& outPersist) {
+    const size_t n = inA.size();
+    cudaStream_t stream = nullptr;
+    DEME_GPU_CALL(cudaStreamCreate(&stream));
+
+    size_t host_bytes = 0, dev_bytes = 0;
+    DEMSolverScratchData scratchPad(&host_bytes, &dev_bytes);
+    DualStruct<DEMDataKT> granData(DEMDataKT{});
+    DualArray<bodyID_t> idPrimitiveA(&host_bytes, &dev_bytes);
+    DualArray<bodyID_t> idPrimitiveB(&host_bytes, &dev_bytes);
+    DualArray<contact_t> contactTypePrimitive(&host_bytes, &dev_bytes);
+    DualArray<notStupidBool_t> contactPersistency(&host_bytes, &dev_bytes);
+
+    idPrimitiveA.bindDevicePointer(&(granData->idPrimitiveA));
+    idPrimitiveB.bindDevicePointer(&(granData->idPrimitiveB));
+    contactTypePrimitive.bindDevicePointer(&(granData->contactTypePrimitive));
+    contactPersistency.bindDevicePointer(&(granData->contactPersistency));
+
+    const size_t alloc_n = std::max<size_t>(1, n);
+    idPrimitiveA.resize(alloc_n, 0);
+    idPrimitiveB.resize(alloc_n, 0);
+    contactTypePrimitive.resize(alloc_n, NOT_A_CONTACT);
+    contactPersistency.resize(alloc_n, CONTACT_NOT_PERSISTENT);
+    for (size_t i = 0; i < n; ++i) {
+        idPrimitiveA[i] = inA[i];
+        idPrimitiveB[i] = inB[i];
+        contactTypePrimitive[i] = inType[i];
+        contactPersistency[i] = inPersist[i];
+    }
+    idPrimitiveA.toDevice();
+    idPrimitiveB.toDevice();
+    contactTypePrimitive.toDevice();
+    contactPersistency.toDevice();
+    granData.toDevice();
+
+    *scratchPad.numPrimitiveContacts = n;
+    removeNullPrimitiveContacts(granData, stream, scratchPad);
+    DEME_GPU_CALL(cudaStreamSynchronize(stream));
+
+    const size_t n_out = *scratchPad.numPrimitiveContacts;
+    idPrimitiveA.toHost();
+    idPrimitiveB.toHost();
+    contactTypePrimitive.toHost();
+    contactPersistency.toHost();
+
+    outA.resize(n_out);
+    outB.resize(n_out);
+    outType.resize(n_out);
+    outPersist.resize(n_out);
+    for (size_t i = 0; i < n_out; ++i) {
+        outA[i] = idPrimitiveA[i];
+        outB[i] = idPrimitiveB[i];
+        outType[i] = contactTypePrimitive[i];
+        outPersist[i] = contactPersistency[i];
+    }
+
+    DEME_GPU_CALL(cudaStreamDestroy(stream));
 }
 
 }  // namespace deme

@@ -18,6 +18,7 @@
 
 #include "DEM/API.h"
 #include "DEM/Models.h"
+#include "algorithms/DEMStaticDeviceSubroutines.h"
 
 #include <algorithm>
 #include <chrono>
@@ -425,6 +426,217 @@ void runNoMeshLifecycleScene(MetricMap& metrics) {
     metrics["lifecycle.phase3_age"] = static_cast<double>(age3);
 }
 
+struct ContactRec {
+    bodyID_t a;
+    bodyID_t b;
+    contact_t type;
+    notStupidBool_t persist;
+    size_t orig_idx;
+};
+
+std::vector<ContactRec> cpuDedupOracle(const std::vector<bodyID_t>& inA,
+                                       const std::vector<bodyID_t>& inB,
+                                       const std::vector<contact_t>& inType,
+                                       const std::vector<notStupidBool_t>& inPersist,
+                                       bool process_persistency) {
+    const size_t n = inA.size();
+    std::vector<ContactRec> recs;
+    recs.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        recs.push_back({inA[i], inB[i], inType[i], inPersist[i], i});
+    }
+    std::stable_sort(recs.begin(), recs.end(), [process_persistency](const ContactRec& x, const ContactRec& y) {
+        if (x.a != y.a) return x.a < y.a;
+        if (x.b != y.b) return x.b < y.b;
+        if (x.type != y.type) return x.type < y.type;
+        if (process_persistency) {
+            const int px = (x.persist == CONTACT_NOT_PERSISTENT) ? 1 : 0;
+            const int py = (y.persist == CONTACT_NOT_PERSISTENT) ? 1 : 0;
+            if (px != py) return px < py;
+        }
+        return false;
+    });
+    std::vector<ContactRec> unique_out;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        if (i == 0 || recs[i].a != recs[i - 1].a || recs[i].b != recs[i - 1].b || recs[i].type != recs[i - 1].type) {
+            unique_out.push_back(recs[i]);
+        }
+    }
+    return unique_out;
+}
+
+void assertDedupMatchesOracle(const std::string& label,
+                              const std::vector<bodyID_t>& inA,
+                              const std::vector<bodyID_t>& inB,
+                              const std::vector<contact_t>& inType,
+                              const std::vector<notStupidBool_t>& inPersist,
+                              bool process_persistency,
+                              size_t safe_entity_count,
+                              bool force_fallback,
+                              bool aliased_io,
+                              bool expected_packed) {
+    const auto expected = cpuDedupOracle(inA, inB, inType, inPersist, process_persistency);
+    std::vector<bodyID_t> outA, outB;
+    std::vector<contact_t> outType;
+    std::vector<notStupidBool_t> outPersist;
+    bool used_packed = false;
+    testDeduplicatePrimitiveContacts(inA, inB, inType, inPersist, process_persistency, safe_entity_count,
+                                     force_fallback, aliased_io, outA, outB, outType, outPersist, used_packed);
+    if (!inA.empty()) {
+        require(used_packed == expected_packed,
+                label + ": unexpected path selection (used_packed=" + std::to_string(used_packed) + ")");
+    }
+    require(outA.size() == expected.size() && outB.size() == expected.size() && outType.size() == expected.size(),
+            label + ": output count mismatch (got " + std::to_string(outA.size()) + ", expected " +
+                std::to_string(expected.size()) + ")");
+    for (size_t i = 0; i < expected.size(); ++i) {
+        require(outA[i] == expected[i].a && outB[i] == expected[i].b && outType[i] == expected[i].type,
+                label + ": mismatch at index " + std::to_string(i));
+        if (process_persistency) {
+            require(outPersist[i] == expected[i].persist,
+                    label + ": persistency mismatch at index " + std::to_string(i));
+        }
+    }
+}
+
+void runDeduplicationUnitTests() {
+    // 1. Empty input
+    assertDedupMatchesOracle("dedup_empty", {}, {}, {}, {}, true, 1024, false, false, false);
+
+    // 2. All 5 supported primitive contact types + duplicate/persistency combinations in scrambled order
+    const std::vector<bodyID_t> inA = {
+        5, 5, 5, 2, 2, 10, 10, 10, 0, 0, 7, 7, 7, 3, 3, 5, 1, 1,
+    };
+    const std::vector<bodyID_t> inB = {
+        9, 9, 9, 4, 4, 3, 3, 3, 1, 1, 8, 8, 8, 6, 6, 9, 2, 2,
+    };
+    const std::vector<contact_t> inType = {
+        SPHERE_SPHERE_CONTACT,       SPHERE_SPHERE_CONTACT,       SPHERE_SPHERE_CONTACT,
+        SPHERE_TRIANGLE_CONTACT,     SPHERE_TRIANGLE_CONTACT,     SPHERE_ANALYTICAL_CONTACT,
+        SPHERE_ANALYTICAL_CONTACT,   SPHERE_ANALYTICAL_CONTACT,   TRIANGLE_TRIANGLE_CONTACT,
+        TRIANGLE_TRIANGLE_CONTACT,   TRIANGLE_ANALYTICAL_CONTACT, TRIANGLE_ANALYTICAL_CONTACT,
+        TRIANGLE_ANALYTICAL_CONTACT, TRIANGLE_TRIANGLE_CONTACT,   SPHERE_TRIANGLE_CONTACT,
+        SPHERE_TRIANGLE_CONTACT,     SPHERE_SPHERE_CONTACT,       SPHERE_SPHERE_CONTACT,
+    };
+    const std::vector<notStupidBool_t> inPersist = {
+        CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT,   // 3rd copy persistent -> must win
+        CONTACT_IS_PERSISTENT,  CONTACT_NOT_PERSISTENT,                          // 1st copy persistent -> must win
+        CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT,  CONTACT_IS_PERSISTENT,   // 2nd & 3rd persistent -> wins
+        CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT,                          // both non-persistent
+        CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT,   // MA persistent wins
+        CONTACT_IS_PERSISTENT,  CONTACT_NOT_PERSISTENT,                          // distinct types on same (3,6)
+        CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT,  CONTACT_IS_PERSISTENT,
+    };
+
+    for (bool proc_p : {false, true}) {
+        for (bool aliased : {false, true}) {
+            // Packed fast path vs retained fallback path on identical input
+            assertDedupMatchesOracle("dedup_5types_packed", inA, inB, inType, inPersist, proc_p, 16, false, aliased,
+                                     true);
+            assertDedupMatchesOracle("dedup_5types_fallback_forced", inA, inB, inType, inPersist, proc_p, 16, true,
+                                     aliased, false);
+        }
+    }
+
+    // 3. Exact 26-bit upper boundary: safe_entity_count == 2^26 (max valid ID = 2^26 - 1 = 0x03FFFFFF) uses packed path.
+    constexpr size_t kLimit26 = (static_cast<size_t>(1) << 26);
+    constexpr bodyID_t kMax26 = static_cast<bodyID_t>(kLimit26 - 1);
+    {
+        const std::vector<bodyID_t> bA = {kMax26, 0, kMax26, 12345, kMax26};
+        const std::vector<bodyID_t> bB = {0, kMax26, kMax26, kMax26, 0};
+        const std::vector<contact_t> bT = {TRIANGLE_TRIANGLE_CONTACT, SPHERE_TRIANGLE_CONTACT,
+                                           TRIANGLE_TRIANGLE_CONTACT, SPHERE_ANALYTICAL_CONTACT,
+                                           TRIANGLE_TRIANGLE_CONTACT};
+        const std::vector<notStupidBool_t> bP = {CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT,
+                                                 CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT};
+        assertDedupMatchesOracle("dedup_exact_26bit_boundary", bA, bB, bT, bP, true, kLimit26, false, false, true);
+        assertDedupMatchesOracle("dedup_exact_26bit_boundary_fallback", bA, bB, bT, bP, true, kLimit26, true, false,
+                                 false);
+    }
+
+    // 4. IDs exceeding 26 bits (safe_entity_count > 2^26) MUST automatically fall back to full 32-bit sorting path!
+    // Include pairs whose low 26 bits collide (0 vs 2^26, 1 vs 2^26+1, 0xFFFFFFFE) so a broken packed path would merge
+    // distinct contacts and fail immediately.
+    {
+        constexpr bodyID_t kOver26 = static_cast<bodyID_t>(kLimit26);          // 0x04000000 (low 26 bits == 0)
+        constexpr bodyID_t kHigh32 = static_cast<bodyID_t>(0xFFFFFFFEu);       // near uint32_t max
+        const std::vector<bodyID_t> hA = {0, kOver26, kOver26, kHigh32, 1, kOver26 + 1, kHigh32};
+        const std::vector<bodyID_t> hB = {0, 0,       0,       kOver26, 0, 0,           kOver26};
+        const std::vector<contact_t> hT = {SPHERE_SPHERE_CONTACT,     SPHERE_SPHERE_CONTACT,
+                                           SPHERE_SPHERE_CONTACT,     TRIANGLE_TRIANGLE_CONTACT,
+                                           SPHERE_TRIANGLE_CONTACT,   SPHERE_TRIANGLE_CONTACT,
+                                           TRIANGLE_TRIANGLE_CONTACT};
+        const std::vector<notStupidBool_t> hP = {CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT,
+                                                 CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT,
+                                                 CONTACT_IS_PERSISTENT};
+        // Auto-fallback when safe_entity_count == 2^26 + 1 (or 2^32)
+        assertDedupMatchesOracle("dedup_over26_auto_fallback_nonaliased", hA, hB, hT, hP, true,
+                                 static_cast<size_t>(kHigh32) + 1, false, false, false);
+        assertDedupMatchesOracle("dedup_over26_auto_fallback_aliased", hA, hB, hT, hP, true,
+                                 static_cast<size_t>(kHigh32) + 1, false, true, false);
+        // Also test safe_entity_count == 2^26 + 1 right at the cutoff
+        assertDedupMatchesOracle("dedup_26plus1_cutoff", {0, kOver26, kOver26}, {0, 0, 0},
+                                 {SPHERE_SPHERE_CONTACT, SPHERE_SPHERE_CONTACT, SPHERE_SPHERE_CONTACT},
+                                 {CONTACT_NOT_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT}, true,
+                                 kLimit26 + 1, false, false, false);
+    }
+
+    // 5. Larger randomized stress batch (10,000 contacts with heavy duplicates across all 5 types)
+    {
+        std::mt19937 rng(20270101u);
+        std::uniform_int_distribution<bodyID_t> dist_id(0, 120);
+        std::uniform_int_distribution<int> dist_type(0, NUM_SUPPORTED_CONTACT_TYPES - 1);
+        std::uniform_int_distribution<int> dist_p(0, 3);
+        constexpr size_t N = 10000;
+        std::vector<bodyID_t> rA(N), rB(N);
+        std::vector<contact_t> rT(N);
+        std::vector<notStupidBool_t> rP(N);
+        for (size_t i = 0; i < N; ++i) {
+            rA[i] = dist_id(rng);
+            rB[i] = dist_id(rng);
+            rT[i] = ALL_CONTACT_TYPES[dist_type(rng)];
+            rP[i] = (dist_p(rng) == 0) ? CONTACT_IS_PERSISTENT : CONTACT_NOT_PERSISTENT;
+        }
+        assertDedupMatchesOracle("dedup_stress_10k_packed", rA, rB, rT, rP, true, 128, false, false, true);
+        assertDedupMatchesOracle("dedup_stress_10k_packed_aliased", rA, rB, rT, rP, false, 128, false, true, true);
+        assertDedupMatchesOracle("dedup_stress_10k_fallback", rA, rB, rT, rP, true, 128, true, false, false);
+    }
+}
+
+void runNullCompactionUnitTests() {
+    auto checkCompact = [](const std::string& label, const std::vector<bodyID_t>& inA, const std::vector<bodyID_t>& inB,
+                           const std::vector<contact_t>& inType, const std::vector<notStupidBool_t>& inPersist) {
+        std::vector<bodyID_t> expA, expB;
+        std::vector<contact_t> expType;
+        std::vector<notStupidBool_t> expPersist;
+        for (size_t i = 0; i < inA.size(); ++i) {
+            if (inType[i] != NOT_A_CONTACT) {
+                expA.push_back(inA[i]);
+                expB.push_back(inB[i]);
+                expType.push_back(inType[i]);
+                expPersist.push_back(inPersist[i]);
+            }
+        }
+        std::vector<bodyID_t> outA, outB;
+        std::vector<contact_t> outType;
+        std::vector<notStupidBool_t> outPersist;
+        testCompactNullPrimitiveContacts(inA, inB, inType, inPersist, outA, outB, outType, outPersist);
+        require(outA == expA && outB == expB && outType == expType && outPersist == expPersist,
+                label + ": null-contact compaction mismatch");
+    };
+
+    checkCompact("null_compact_empty", {}, {}, {}, {});
+    checkCompact("null_compact_all_kept", {1, 2, 3}, {4, 5, 6},
+                 {SPHERE_SPHERE_CONTACT, SPHERE_TRIANGLE_CONTACT, TRIANGLE_ANALYTICAL_CONTACT},
+                 {CONTACT_IS_PERSISTENT, CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT});
+    checkCompact("null_compact_all_null", {1, 2, 3}, {4, 5, 6}, {NOT_A_CONTACT, NOT_A_CONTACT, NOT_A_CONTACT},
+                 {CONTACT_NOT_PERSISTENT, CONTACT_IS_PERSISTENT, CONTACT_NOT_PERSISTENT});
+    checkCompact("null_compact_mixed_5types", {10, 11, 12, 13, 14, 15, 16, 17}, {20, 21, 22, 23, 24, 25, 26, 27},
+                 {NOT_A_CONTACT, SPHERE_SPHERE_CONTACT, NOT_A_CONTACT, SPHERE_TRIANGLE_CONTACT,
+                  SPHERE_ANALYTICAL_CONTACT, NOT_A_CONTACT, TRIANGLE_TRIANGLE_CONTACT, TRIANGLE_ANALYTICAL_CONTACT},
+                 {0, 1, 1, 0, 1, 0, 1, 0});
+}
+
 void writeGolden(const std::filesystem::path& path, const MetricMap& metrics) {
     std::ofstream out(path);
     require(out.good(), "cannot open golden output file: " + path.string());
@@ -479,6 +691,8 @@ int main(int argc, char** argv) {
         }
 
         runComparatorSelfTests();
+        runDeduplicationUnitTests();
+        runNullCompactionUnitTests();
 
         ScopedTempDir tmp_dir;
         MetricMap metrics;

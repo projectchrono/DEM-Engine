@@ -960,6 +960,258 @@ __global__ void markUniqueTriples(const bodyID_t* idA,
     }
 }
 
+// Pack (idA: idBits | idB: idBits | contactType: 8 | persistSortBit: 1) into a single uint64_t key
+// together with its original index for a single stable CUB radix sort (valid when idBits <= 26, i.e., IDs < 2^26).
+__global__ void buildPackedContactKeyAndIndex(const bodyID_t* idA,
+                                              const bodyID_t* idB,
+                                              const contact_t* contactType,
+                                              const notStupidBool_t* persistency,
+                                              unsigned long long* keys,
+                                              contactPairs_t* indices,
+                                              size_t n,
+                                              unsigned int idBits,
+                                              bool prefer_persistent) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        const unsigned long long a_part = static_cast<unsigned long long>(idA[myID]) << (idBits + 9u);
+        const unsigned long long b_part = static_cast<unsigned long long>(idB[myID]) << 9u;
+        const unsigned long long type_part = static_cast<unsigned long long>(contactType[myID]) << 1u;
+        const unsigned long long persist_part =
+            prefer_persistent ? static_cast<unsigned long long>(persistency[myID] == CONTACT_NOT_PERSISTENT) : 0ull;
+        keys[myID] = a_part | b_part | type_part | persist_part;
+        indices[myID] = myID;
+    }
+}
+
+// Build (idB, contactType, persistSortBit) key together with original index for the >26-bit fallback path.
+__global__ void buildKeyBTypePersistAndIndex(const bodyID_t* idB,
+                                             const contact_t* contactType,
+                                             const notStupidBool_t* persistency,
+                                             unsigned long long* keys,
+                                             contactPairs_t* indices,
+                                             size_t n,
+                                             bool prefer_persistent) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        const unsigned long long high = (static_cast<unsigned long long>(idB[myID]) << 32);
+        const unsigned long long type_part = (static_cast<unsigned long long>(contactType[myID]) << 1);
+        const unsigned long long persist_part =
+            prefer_persistent ? static_cast<unsigned long long>(persistency[myID] == CONTACT_NOT_PERSISTENT) : 0ull;
+        keys[myID] = high | type_part | persist_part;
+        indices[myID] = myID;
+    }
+}
+
+// Mark unique (idA, idB, contactType) entries directly from sorted packed 64-bit keys (ignoring bit 0 = persistency).
+__global__ void markUniquePackedKeys(const unsigned long long* sortedKeys,
+                                     notStupidBool_t* retain_flags,
+                                     size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        if (myID == 0) {
+            retain_flags[myID] = (notStupidBool_t)1;
+            return;
+        }
+        retain_flags[myID] =
+            ((sortedKeys[myID] >> 1u) != (sortedKeys[myID - 1] >> 1u)) ? (notStupidBool_t)1 : (notStupidBool_t)0;
+    }
+}
+
+// Mark unique (idA, idB, contactType) entries through a sorted index permutation without materializing intermediate arrays.
+__global__ void markUniqueTriplesByIndex(const bodyID_t* srcA,
+                                         const bodyID_t* srcB,
+                                         const contact_t* srcType,
+                                         const contactPairs_t* sortedIdx,
+                                         notStupidBool_t* retain_flags,
+                                         size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        if (myID == 0) {
+            retain_flags[myID] = (notStupidBool_t)1;
+            return;
+        }
+        const contactPairs_t cur = sortedIdx[myID];
+        const contactPairs_t prev = sortedIdx[myID - 1];
+        const bool is_dup = (srcA[cur] == srcA[prev]) && (srcB[cur] == srcB[prev]) && (srcType[cur] == srcType[prev]);
+        retain_flags[myID] = is_dup ? (notStupidBool_t)0 : (notStupidBool_t)1;
+    }
+}
+
+// Single-pass scan-based compaction of primitive contact arrays (replaces 3-4 separate cub::DeviceSelect::Flagged passes).
+__global__ void compactPrimitiveContactsByScan(const bodyID_t* srcA,
+                                               const bodyID_t* srcB,
+                                               const contact_t* srcType,
+                                               const notStupidBool_t* srcPersist,
+                                               const notStupidBool_t* keepFlags,
+                                               const contactPairs_t* writeOffsets,
+                                               bodyID_t* dstA,
+                                               bodyID_t* dstB,
+                                               contact_t* dstType,
+                                               notStupidBool_t* dstPersist,
+                                               size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n && keepFlags[myID]) {
+        const contactPairs_t dst = writeOffsets[myID];
+        dstA[dst] = srcA[myID];
+        dstB[dst] = srcB[myID];
+        dstType[dst] = srcType[myID];
+        if (dstPersist != nullptr) {
+            dstPersist[dst] = srcPersist[myID];
+        }
+    }
+}
+
+// Single-pass fused gather + scan compaction from a sorted index permutation.
+__global__ void compactSortedContactsByScan(const bodyID_t* srcA,
+                                            const bodyID_t* srcB,
+                                            const contact_t* srcType,
+                                            const notStupidBool_t* srcPersist,
+                                            const contactPairs_t* sortedIdx,
+                                            const notStupidBool_t* keepFlags,
+                                            const contactPairs_t* writeOffsets,
+                                            bodyID_t* dstA,
+                                            bodyID_t* dstB,
+                                            contact_t* dstType,
+                                            notStupidBool_t* dstPersist,
+                                            size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n && keepFlags[myID]) {
+        const contactPairs_t src = sortedIdx[myID];
+        const contactPairs_t dst = writeOffsets[myID];
+        dstA[dst] = srcA[src];
+        dstB[dst] = srcB[src];
+        dstType[dst] = srcType[src];
+        if (dstPersist != nullptr) {
+            dstPersist[dst] = srcPersist[src];
+        }
+    }
+}
+
+// Populate concatenated persistency flags: [0, numPersist) -> CONTACT_IS_PERSISTENT, [numPersist, n) -> CONTACT_NOT_PERSISTENT.
+__global__ void fillSplitPersistency(notStupidBool_t* arr, size_t numPersist, size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        arr[myID] = (myID < numPersist) ? CONTACT_IS_PERSISTENT : CONTACT_NOT_PERSISTENT;
+    }
+}
+
+// Fused multi-array gather of primitive contact fields by index permutation.
+__global__ void gatherPrimitiveContactsByIndex(const bodyID_t* srcA,
+                                               const bodyID_t* srcB,
+                                               const contact_t* srcType,
+                                               const notStupidBool_t* srcPersist,
+                                               const patchIDPair_t* srcPatchPairs,
+                                               const contactPairs_t* idx,
+                                               bodyID_t* dstA,
+                                               bodyID_t* dstB,
+                                               contact_t* dstType,
+                                               notStupidBool_t* dstPersist,
+                                               patchIDPair_t* dstPatchPairs,
+                                               contact_t fixedType,
+                                               size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        const contactPairs_t src = idx[myID];
+        dstA[myID] = srcA[src];
+        dstB[myID] = srcB[src];
+        if (dstType != nullptr) {
+            dstType[myID] = (srcType != nullptr) ? srcType[src] : fixedType;
+        }
+        if (dstPersist != nullptr) {
+            dstPersist[myID] = srcPersist[src];
+        }
+        if (dstPatchPairs != nullptr) {
+            dstPatchPairs[myID] = srcPatchPairs[src];
+        }
+    }
+}
+
+// Fused 7-array gather after island composite-key sorting in the complex island-flooding route.
+__global__ void gatherIslandSortedContacts(const bodyID_t* srcA,
+                                           const bodyID_t* srcB,
+                                           const contact_t* srcType,
+                                           const notStupidBool_t* srcPersist,
+                                           const patchIDPair_t* srcPatchPairs,
+                                           const bodyID_t* srcIslandLabel,
+                                           const uint64_t* srcIslandKeyLo,
+                                           const contactPairs_t* idx,
+                                           bodyID_t* dstA,
+                                           bodyID_t* dstB,
+                                           contact_t* dstType,
+                                           notStupidBool_t* dstPersist,
+                                           patchIDPair_t* dstPatchPairs,
+                                           bodyID_t* dstIslandLabel,
+                                           uint64_t* dstIslandKeyLo,
+                                           size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        const contactPairs_t src = idx[myID];
+        dstA[myID] = srcA[src];
+        dstB[myID] = srcB[src];
+        dstType[myID] = srcType[src];
+        dstPersist[myID] = srcPersist[src];
+        dstPatchPairs[myID] = srcPatchPairs[src];
+        dstIslandLabel[myID] = srcIslandLabel[src];
+        dstIslandKeyLo[myID] = srcIslandKeyLo[src];
+    }
+}
+
+// Fused 2-array gather for stabilizeFloodedPatchIslandIDs.
+__global__ void gatherTwoArraysU64BodyID(const uint64_t* srcKey,
+                                         const bodyID_t* srcVal,
+                                         const contactPairs_t* idx,
+                                         uint64_t* dstKey,
+                                         bodyID_t* dstVal,
+                                         size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n) {
+        const contactPairs_t src = idx[myID];
+        dstKey[myID] = srcKey[src];
+        dstVal[myID] = srcVal[src];
+    }
+}
+
+// Scatter first representative of each (type, patchPair) group using inclusive-scanned groupIndex directly.
+__global__ void scatterGroupRepresentatives(const contact_t* contactTypes,
+                                            const bodyID_t* idA,
+                                            const bodyID_t* idB,
+                                            const contactPairs_t* isNewGroup,
+                                            const contactPairs_t* groupIndex,
+                                            contact_t* groupTypes,
+                                            bodyID_t* groupPrimA,
+                                            bodyID_t* groupPrimB,
+                                            size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n && (myID == 0 || isNewGroup[myID] != 0)) {
+        const contactPairs_t g = groupIndex[myID];
+        groupTypes[g] = contactTypes[myID];
+        groupPrimA[g] = idA[myID];
+        groupPrimB[g] = idB[myID];
+    }
+}
+
+// Scatter and decode first representative of each flooded patch island directly using inclusive-scanned geomToPatchMap.
+__global__ void scatterIslandPatchRepresentatives(const patchIDPair_t* patchPairs,
+                                                  const contact_t* contactTypes,
+                                                  const bodyID_t* islandLabels,
+                                                  const contactPairs_t* isNewIsland,
+                                                  const contactPairs_t* geomToPatchMap,
+                                                  bodyID_t* idPatchA,
+                                                  bodyID_t* idPatchB,
+                                                  contact_t* contactTypePatch,
+                                                  bodyID_t* contactPatchIsland,
+                                                  size_t n) {
+    const contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
+    if (myID < n && (myID == 0 || isNewIsland[myID] != 0)) {
+        const contactPairs_t p = geomToPatchMap[myID];
+        const patchIDPair_t pair = patchPairs[myID];
+        idPatchA[p] = decodeTypeA<patchIDPair_t, bodyID_t>(pair);
+        idPatchB[p] = decodeTypeB<patchIDPair_t, bodyID_t>(pair);
+        contactTypePatch[p] = contactTypes[myID];
+        contactPatchIsland[p] = islandLabels[myID];
+    }
+}
+
 __global__ void fillPrimitivePatchIslandLabels(const contactPairs_t* geomToPatchMap,
                                                const bodyID_t* contactPatchIsland,
                                                const contact_t* primitiveContactTypes,

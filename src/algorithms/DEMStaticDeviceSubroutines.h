@@ -304,6 +304,30 @@ void fillMarginValues(DEMSimParams* simParams,
                       size_t nAnal,
                       cudaStream_t& this_stream);
 
+// Standalone GPU unit-test entry points for kT contact deduplication and null-contact compaction.
+void testDeduplicatePrimitiveContacts(const std::vector<bodyID_t>& inA,
+                                      const std::vector<bodyID_t>& inB,
+                                      const std::vector<contact_t>& inType,
+                                      const std::vector<notStupidBool_t>& inPersist,
+                                      bool process_persistency,
+                                      size_t safe_entity_count,
+                                      bool force_fallback,
+                                      bool aliased_io,
+                                      std::vector<bodyID_t>& outA,
+                                      std::vector<bodyID_t>& outB,
+                                      std::vector<contact_t>& outType,
+                                      std::vector<notStupidBool_t>& outPersist,
+                                      bool& used_packed_path);
+
+void testCompactNullPrimitiveContacts(const std::vector<bodyID_t>& inA,
+                                      const std::vector<bodyID_t>& inB,
+                                      const std::vector<contact_t>& inType,
+                                      const std::vector<notStupidBool_t>& inPersist,
+                                      std::vector<bodyID_t>& outA,
+                                      std::vector<bodyID_t>& outB,
+                                      std::vector<contact_t>& outType,
+                                      std::vector<notStupidBool_t>& outPersist);
+
 }  // namespace deme
 
 #endif
