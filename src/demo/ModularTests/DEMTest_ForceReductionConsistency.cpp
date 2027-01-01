@@ -32,13 +32,16 @@
 #include "DEM/API.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -116,15 +119,19 @@ struct OwnerWrench {
     double3 torque = make_double3(0.0, 0.0, 0.0);
 };
 
-// Reconstruct exact per-owner contact wrench (global force + global torque about owner CoM) from recorded contacts.
+// Reconstruct exact per-owner contact wrench (global force + owner-local torque about owner CoM) from recorded
+// contacts, reading A and B forces/torques independently and rotating total torque into each owner's local frame.
 std::map<bodyID_t, OwnerWrench> computeCpuOwnerWrenches(const std::shared_ptr<ContactInfoContainer>& info,
-                                                        const std::vector<float3>& owner_pos) {
+                                                        const std::vector<float3>& owner_pos,
+                                                        const std::vector<float4>& owner_oriq) {
     std::map<bodyID_t, OwnerWrench> wrenches;
     const auto& ownersA = info->GetAOwner();
     const auto& ownersB = info->GetBOwner();
-    const auto& forces = info->GetForce();
+    const auto& forcesA = info->GetForceA();
+    const auto& forcesB = info->GetForceB();
     const auto& points = info->GetPoint();
-    const auto& torques = info->GetTorque();
+    const auto& torquesA = info->GetTorqueA();
+    const auto& torquesB = info->GetTorqueB();
     const auto addContact = [&](bodyID_t owner, const double3& p, const double3& f, const double3& t) {
         OwnerWrench& w = wrenches[owner];
         w.force += f;
@@ -132,20 +139,29 @@ std::map<bodyID_t, OwnerWrench> computeCpuOwnerWrenches(const std::shared_ptr<Co
     };
     for (size_t i = 0; i < info->Size(); ++i) {
         const double3 p = to_double3(points[i]);
-        const double3 f = to_double3(forces[i]);
-        const double3 t = to_double3(torques[i]);
-        addContact(ownersA[i], p, f, t);
-        addContact(ownersB[i], p, -1.0 * f, -1.0 * t);
+        addContact(ownersA[i], p, to_double3(forcesA[i]), to_double3(torquesA[i]));
+        addContact(ownersB[i], p, to_double3(forcesB[i]), to_double3(torquesB[i]));
+    }
+    // Rotate each owner's summed global torque into its local frame to match I_local * GetOwnerAngAcc.
+    for (auto& [owner, w] : wrenches) {
+        const float4 q = owner_oriq[owner];
+        const float4 q_inv = make_float4(-q.x, -q.y, -q.z, q.w);
+        applyOriQToVector3(w.torque, q_inv);
     }
     return wrenches;
 }
 
-// Wrench that the solver applied to an owner, recovered from its accelerations (isotropic MOI).
-OwnerWrench wrenchFromAcc(const float3& acc, const float3& ang_acc, double mass, double moi) {
+// Wrench that the solver applied to an owner, recovered from its accelerations (general diagonal MOI).
+OwnerWrench wrenchFromAcc(const float3& acc, const float3& ang_acc, double mass, const float3& moi) {
     OwnerWrench w;
     w.force = mass * to_double3(acc);
-    w.torque = moi * to_double3(ang_acc);
+    w.torque = make_double3(static_cast<double>(moi.x) * ang_acc.x, static_cast<double>(moi.y) * ang_acc.y,
+                            static_cast<double>(moi.z) * ang_acc.z);
     return w;
+}
+
+OwnerWrench wrenchFromAcc(const float3& acc, const float3& ang_acc, double mass, double moi) {
+    return wrenchFromAcc(acc, ang_acc, mass, make_float3(static_cast<float>(moi)));
 }
 
 // Compare all six wrench components. Only the absolute torque tolerance depends on the case (lever arms differ).
@@ -159,6 +175,38 @@ void nearWrench(const OwnerWrench& actual,
     near(actual.torque.x, expected.torque.x, label + " Tx", 2e-4, torque_abs_tol);
     near(actual.torque.y, expected.torque.y, label + " Ty", 2e-4, torque_abs_tol);
     near(actual.torque.z, expected.torque.z, label + " Tz", 2e-4, torque_abs_tol);
+}
+
+void runOracleSelfTests() {
+    // Planted oracle self-test 1: independent B-only force/torque must NOT be fabricated by negating A.
+    const unsigned int content = CNT_OUTPUT_CONTENT::OWNER | CNT_OUTPUT_CONTENT::FORCE | CNT_OUTPUT_CONTENT::TORQUE |
+                                 CNT_OUTPUT_CONTENT::CNT_POINT;
+    const std::vector<std::pair<std::string, std::string>> no_keys;
+    auto info = std::make_shared<ContactInfoContainer>(content, no_keys);
+    info->ResizeAll(1);
+    info->GetAOwner()[0] = 0;
+    info->GetBOwner()[0] = 1;
+    info->GetPoint()[0] = make_float3(0.f);
+    info->GetForceA()[0] = make_float3(0.f);
+    info->GetTorqueA()[0] = make_float3(0.f);
+    info->GetForceB()[0] = make_float3(0.f, 3.f, 0.f);
+    info->GetTorqueB()[0] = make_float3(0.f, 0.f, 4.f);
+    const std::vector<float3> positions = {make_float3(0.f), make_float3(0.f)};
+    const std::vector<float4> id_quats = {make_float4(0.f, 0.f, 0.f, 1.f), make_float4(0.f, 0.f, 0.f, 1.f)};
+    const auto w_b = computeCpuOwnerWrenches(info, positions, id_quats).at(1);
+    near(w_b.force.y, 3.0, "oracle self-test B-only Fy", 1e-12, 1e-12);
+    near(w_b.torque.z, 4.0, "oracle self-test B-only Tz", 1e-12, 1e-12);
+    require(!isNear(0.0, w_b.force.y, 2e-4, 1e-4), "oracle self-test must reject dropped B reaction");
+
+    // Planted oracle self-test 2: +90 deg Z-rotated owner under global +Y torque -> local +X torque.
+    info->GetForceB()[0] = make_float3(0.f);
+    info->GetTorqueB()[0] = make_float3(0.f);
+    info->GetTorqueA()[0] = make_float3(0.f, 2.f, 0.f);
+    const float s = std::sqrt(0.5f);
+    const std::vector<float4> rot_quats = {make_float4(0.f, 0.f, s, s), make_float4(0.f, 0.f, 0.f, 1.f)};
+    const auto w_rot = computeCpuOwnerWrenches(info, positions, rot_quats).at(0);
+    const OwnerWrench expected_local = wrenchFromAcc(make_float3(0.f), make_float3(1.f, 0.f, 0.f), 1.0, 2.0);
+    nearWrench(expected_local, w_rot, "oracle self-test +90deg Z local torque", 1e-5);
 }
 
 // Add an analytical wall that the tests never Track(), so its owner has to be found through its family.
@@ -286,6 +334,7 @@ void runHighFanInFixedWall(const std::filesystem::path& tmp_dir,
     const auto all_acc = solver.GetOwnerAcc(0, static_cast<bodyID_t>(fams.size()));
     const auto all_ang = solver.GetOwnerAngAcc(0, static_cast<bodyID_t>(fams.size()));
     const auto all_pos = solver.GetOwnerPosition(0, static_cast<bodyID_t>(fams.size()));
+    const auto all_oriq = solver.GetOwnerOriQ(0, static_cast<bodyID_t>(fams.size()));
     const auto all_vel = solver.GetOwnerVelocity(0, static_cast<bodyID_t>(fams.size()));
 
     const OwnerWrench wall = wrenchFromAcc(all_acc[wall_owner], all_ang[wall_owner], wall_mass, wall_moi);
@@ -297,7 +346,7 @@ void runHighFanInFixedWall(const std::filesystem::path& tmp_dir,
             tag + ": expected nonzero reaction torque about +Y, got " + std::to_string(wall.torque.y));
 
     // Compare wall acceleration & angular acceleration directly against CPU wrench oracle over recorded contacts.
-    nearWrench(wall, computeCpuOwnerWrenches(info, all_pos).at(wall_owner), tag + " wall vs CPU oracle", 1e-3);
+    nearWrench(wall, computeCpuOwnerWrenches(info, all_pos, all_oriq).at(wall_owner), tag + " wall vs CPU oracle", 1e-3);
 
     // Newton's 3rd law check across all spheres and the untracked fixed wall.
     double3 sum_sph_force = make_double3(0.0, 0.0, 0.0);
@@ -374,8 +423,9 @@ void runSparseMultiOwnerFanIn(bool collect_in_place, MetricMap& metrics) {
     const auto accs = solver.GetOwnerAcc(0, n_owners);
     const auto angs = solver.GetOwnerAngAcc(0, n_owners);
     const auto poss = solver.GetOwnerPosition(0, n_owners);
+    const auto oriqs = solver.GetOwnerOriQ(0, n_owners);
     const auto info = solver.GetContactDetailedInfo();
-    const auto cpu_wrenches = computeCpuOwnerWrenches(info, poss);
+    const auto cpu_wrenches = computeCpuOwnerWrenches(info, poss, oriqs);
 
     auto verifyWall = [&](unsigned int family, float mass, float moi, const std::string& wname) {
         const bodyID_t oid = findOwnerOfFamily(fams, family, tag);
@@ -450,10 +500,31 @@ void runNoncontiguousMaskTest(bool collect_in_place, MetricMap& metrics) {
     const auto accs = solver.GetOwnerAcc(0, n_owners);
     const auto angs = solver.GetOwnerAngAcc(0, n_owners);
     const auto poss = solver.GetOwnerPosition(0, n_owners);
-    const auto wrenches = computeCpuOwnerWrenches(solver.GetContactDetailedInfo(), poss);
+    const auto oriqs = solver.GetOwnerOriQ(0, n_owners);
+    const auto info = solver.GetContactDetailedInfo();
+    const auto wrenches = computeCpuOwnerWrenches(info, poss, oriqs);
 
     const bodyID_t o0 = findOwnerOfFamily(fams, 10, tag);
     const bodyID_t o1 = findOwnerOfFamily(fams, 11, tag);
+
+    // Assert actual per-32-lane B-owner nonzero masks so alternating noncontiguous warp reduction is proven, not assumed.
+    const auto& ob = info->GetBOwner();
+    const auto& fb = info->GetForceB();
+    require(info->Size() == 64, tag + ": expected 64 recorded contacts");
+    for (size_t base = 0; base < info->Size(); base += 32) {
+        uint32_t mask0 = 0u, mask1 = 0u;
+        for (size_t lane = 0; lane < 32; ++lane) {
+            require(hasNonZero3(fb[base + lane]), tag + ": expected nonzero B force on every alternating contact");
+            if (ob[base + lane] == o0) {
+                mask0 |= (1u << lane);
+            } else if (ob[base + lane] == o1) {
+                mask1 |= (1u << lane);
+            }
+        }
+        require((mask0 == 0x55555555u && mask1 == 0xAAAAAAAAu) || (mask0 == 0xAAAAAAAAu && mask1 == 0x55555555u),
+                tag + ": expected alternating noncontiguous B-owner warp masks 0x55555555 / 0xAAAAAAAA");
+    }
+
     const OwnerWrench w0 = wrenchFromAcc(accs[o0], angs[o0], m0, i0);
     const OwnerWrench w1 = wrenchFromAcc(accs[o1], angs[o1], m1, i1);
     nearWrench(w0, wrenches.at(o0), tag + " w0", 1e-4);
@@ -465,73 +536,74 @@ void runNoncontiguousMaskTest(bool collect_in_place, MetricMap& metrics) {
     metrics[tag + ".w1_fz"] = w1.force.z;
 }
 
-// Case 3b: Torque-only contribution test (force == 0, A_only_torque = +T, B_only_torque = -T) across 48 spheres
-// hitting 1 untracked fixed wall (1 full dominant warp of 32 + 1 partial 16-lane warp -> tests both Stage-1
-// warp reduction and Stage-2 __syncthreads_or block merge with hasForce == false && hasTorque == true!).
+// Case 3b: Torque-only contribution test (force == 0, A_only_torque = +T, B_only_torque = -T).
+// Exercises both n_sph = 49 (32 + 17 -> TWO staged warps > 16 merging in Stage 2!) and n_sph = 16 (non-hot boundary).
 void runTorqueOnlyTest(bool collect_in_place) {
-    const std::string tag = std::string("torque_only_") + (collect_in_place ? "inplace" : "outofplace");
+    for (int n_sph : {16, 49}) {
+        const std::string tag =
+            std::string("torque_only_") + std::to_string(n_sph) + "_" + (collect_in_place ? "inplace" : "outofplace");
 
-    DEMSolver solver(1);
-    solver.SetVerbosity("ERROR");
-    solver.InstructBoxDomainDimension(2.0f, 2.0f, 2.0f);
-    solver.SetGravitationalAcceleration(make_float3(0.f, 0.f, 0.f));
-    solver.SetTimeStepSize(1e-5f);
-    solver.SetSynchronizedMode();
-    solver.SetCollectAccRightAfterForceCalc(collect_in_place);
-    solver.SetFamilyFixed(10);
-    solver.SetInitBinNumTarget(16);
-    solver.DefineContactForceModel(R"(
-        if (overlapDepth > 0) {
-            force = make_float3(0.f, 0.f, 0.f);
-            A_only_torque = make_float3(0.04f, -0.02f, 0.03f);
-            B_only_torque = make_float3(-0.04f, 0.02f, -0.03f);
+        DEMSolver solver(1);
+        solver.SetVerbosity("ERROR");
+        solver.InstructBoxDomainDimension(2.0f, 2.0f, 2.0f);
+        solver.SetGravitationalAcceleration(make_float3(0.f, 0.f, 0.f));
+        solver.SetTimeStepSize(1e-5f);
+        solver.SetSynchronizedMode();
+        solver.SetCollectAccRightAfterForceCalc(collect_in_place);
+        solver.SetFamilyFixed(10);
+        solver.SetInitBinNumTarget(16);
+        solver.DefineContactForceModel(R"(
+            if (overlapDepth > 0) {
+                force = make_float3(0.f, 0.f, 0.f);
+                A_only_torque = make_float3(0.04f, -0.02f, 0.03f);
+                B_only_torque = make_float3(-0.04f, 0.02f, -0.03f);
+            }
+        )");
+
+        auto mat = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.5f}});
+        const float3 wall_moi = make_float3(2.f, 3.f, 4.f);
+        addPlaneWall(solver, make_float3(0.f, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), mat, 10, 10.f, wall_moi);
+
+        constexpr float r = 0.004f;
+        constexpr float m_sph = 1e-3f;
+        const float i_sph = 0.4f * m_sph * r * r;
+        auto sph = solver.LoadSphereType(m_sph, r, mat);
+        std::vector<float3> pts;
+        pts.reserve(n_sph);
+        for (int k = 0; k < n_sph; ++k) {
+            pts.push_back(make_float3(-0.5f + 0.02f * k, 0.f, r - 2e-4f));
         }
-    )");
+        auto batch = solver.AddClumps(sph, pts);
+        batch->SetFamily(1);
 
-    auto mat = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.5f}});
-    const float3 wall_moi = make_float3(2.f, 3.f, 4.f);
-    addPlaneWall(solver, make_float3(0.f, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), mat, 10, 10.f, wall_moi);
+        solver.Initialize();
+        solver.DoDynamicsThenSync(1e-5f);
 
-    constexpr int n_sph = 48;
-    constexpr float r = 0.004f;
-    constexpr float m_sph = 1e-3f;
-    const float i_sph = 0.4f * m_sph * r * r;
-    auto sph = solver.LoadSphereType(m_sph, r, mat);
-    std::vector<float3> pts;
-    pts.reserve(n_sph);
-    for (int k = 0; k < n_sph; ++k) {
-        pts.push_back(make_float3(-0.5f + 0.02f * k, 0.f, r - 2e-4f));
-    }
-    auto batch = solver.AddClumps(sph, pts);
-    batch->SetFamily(1);
-
-    solver.Initialize();
-    solver.DoDynamicsThenSync(1e-5f);
-
-    require(solver.GetNumContacts() == n_sph, tag + ": expected exact 48 active torque-only contacts");
-    const auto fams = solver.GetOwnerFamily(0, n_sph + 1);
-    const auto accs = solver.GetOwnerAcc(0, n_sph + 1);
-    const auto angs = solver.GetOwnerAngAcc(0, n_sph + 1);
-    for (bodyID_t oid = 0; oid < n_sph + 1; ++oid) {
-        // Linear acceleration must be exact zero on wall and every sphere.
-        near(accs[oid].x, 0.0, tag + " ax", 0.0, 1e-12);
-        near(accs[oid].y, 0.0, tag + " ay", 0.0, 1e-12);
-        near(accs[oid].z, 0.0, tag + " az", 0.0, 1e-12);
-        if (fams[oid] == 10) {
-            near(angs[oid].x, -n_sph * 0.04 / wall_moi.x, tag + " wall alpha_x", 1e-5, 1e-7);
-            near(angs[oid].y, +n_sph * 0.02 / wall_moi.y, tag + " wall alpha_y", 1e-5, 1e-7);
-            near(angs[oid].z, -n_sph * 0.03 / wall_moi.z, tag + " wall alpha_z", 1e-5, 1e-7);
-        } else {
-            near(angs[oid].x, +0.04 / i_sph, tag + " sph alpha_x", 1e-5, 1e-4);
-            near(angs[oid].y, -0.02 / i_sph, tag + " sph alpha_y", 1e-5, 1e-4);
-            near(angs[oid].z, +0.03 / i_sph, tag + " sph alpha_z", 1e-5, 1e-4);
+        require(solver.GetNumContacts() == static_cast<size_t>(n_sph),
+                tag + ": expected exact " + std::to_string(n_sph) + " active torque-only contacts");
+        const auto fams = solver.GetOwnerFamily(0, static_cast<bodyID_t>(n_sph + 1));
+        const auto accs = solver.GetOwnerAcc(0, static_cast<bodyID_t>(n_sph + 1));
+        const auto angs = solver.GetOwnerAngAcc(0, static_cast<bodyID_t>(n_sph + 1));
+        for (bodyID_t oid = 0; oid < static_cast<bodyID_t>(n_sph + 1); ++oid) {
+            near(accs[oid].x, 0.0, tag + " ax", 0.0, 1e-12);
+            near(accs[oid].y, 0.0, tag + " ay", 0.0, 1e-12);
+            near(accs[oid].z, 0.0, tag + " az", 0.0, 1e-12);
+            if (fams[oid] == 10) {
+                near(angs[oid].x, -n_sph * 0.04 / wall_moi.x, tag + " wall alpha_x", 1e-5, 1e-7);
+                near(angs[oid].y, +n_sph * 0.02 / wall_moi.y, tag + " wall alpha_y", 1e-5, 1e-7);
+                near(angs[oid].z, -n_sph * 0.03 / wall_moi.z, tag + " wall alpha_z", 1e-5, 1e-7);
+            } else {
+                near(angs[oid].x, +0.04 / i_sph, tag + " sph alpha_x", 1e-5, 1e-4);
+                near(angs[oid].y, -0.02 / i_sph, tag + " sph alpha_y", 1e-5, 1e-4);
+                near(angs[oid].z, +0.03 / i_sph, tag + " sph alpha_z", 1e-5, 1e-4);
+            }
         }
     }
 }
 
-// Case 3c: Dominant A-side owner fan-in (11 flat 70-sphere clumps on a fixed plane, with every 7th sphere
-// in the extra-margin zero-force zone). More than 16 loaded contacts in a warp belong to a single clump owner A
-// as well as the plane owner B, exercising BOTH the A-side and B-side block-reduction paths simultaneously.
+// Case 3c: Dominant A-side & B-side owner fan-in with fixed-pose clumps (11 flat 70-sphere clumps on a fixed plane,
+// every 7th sphere in the extra-margin zero-force zone). Fixes both families so poses match force time exactly,
+// and asserts >= 2 qualifying (>16-lane) warps for the SAME owner inside the SAME 256-thread block on BOTH sides.
 void runDominantASideClumpTest(bool collect_in_place, MetricMap& metrics) {
     const std::string tag = std::string("dominant_a_") + (collect_in_place ? "inplace" : "outofplace");
 
@@ -543,6 +615,7 @@ void runDominantASideClumpTest(bool collect_in_place, MetricMap& metrics) {
     solver.SetSynchronizedMode();
     solver.SetCollectAccRightAfterForceCalc(collect_in_place);
     solver.SetContactOutputContent({"OWNER", "FORCE", "POINT", "TORQUE"});
+    solver.SetFamilyFixed(1);
     solver.SetFamilyFixed(10);
     solver.SetFamilyExtraMargin(1, 0.002f);
     solver.SetInitBinNumTarget(16);
@@ -573,40 +646,58 @@ void runDominantASideClumpTest(bool collect_in_place, MetricMap& metrics) {
     batch->SetFamily(1);
 
     solver.Initialize();
-    solver.DoDynamicsThenSync(5e-5f);
+    solver.DoDynamicsThenSync(2e-5f);
 
     const auto info = solver.GetContactDetailedInfo();
     require(info->Size() == static_cast<size_t>(per_clump * n_clumps),
             tag + ": expected exact 770 sphere-plane pairs, got " + std::to_string(info->Size()));
 
-    // Verify that both A-side and B-side owners exceed 16 loaded lanes in at least one 32-lane warp.
-    int hot_warps_a = 0, hot_warps_b = 0;
-    std::map<bodyID_t, int> lanes_a, lanes_b;
+    // Require >= 2 qualifying (>16-lane) warps for the SAME owner inside the SAME 256-thread block on BOTH sides.
+    int blocks_with_merge_a = 0, blocks_with_merge_b = 0;
     const auto& oa = info->GetAOwner();
     const auto& ob = info->GetBOwner();
-    const auto& fvec = info->GetForce();
-    for (size_t i = 0; i < info->Size(); ++i) {
-        if (hasNonZero3(fvec[i])) {
-            ++lanes_a[oa[i]];
-            ++lanes_b[ob[i]];
+    const auto& fa = info->GetForceA();
+    const auto& fb = info->GetForceB();
+    for (size_t blk = 0; blk < info->Size(); blk += 256) {
+        const size_t blk_end = std::min(blk + 256, info->Size());
+        std::map<bodyID_t, int> hot_warps_a, hot_warps_b;
+        for (size_t w = blk; w < blk_end; w += 32) {
+            const size_t w_end = std::min(w + 32, blk_end);
+            std::map<bodyID_t, int> la, lb;
+            for (size_t i = w; i < w_end; ++i) {
+                if (hasNonZero3(fa[i])) ++la[oa[i]];
+                if (hasNonZero3(fb[i])) ++lb[ob[i]];
+            }
+            for (const auto& [o, cnt] : la) {
+                if (cnt > 16) ++hot_warps_a[o];
+            }
+            for (const auto& [o, cnt] : lb) {
+                if (cnt > 16) ++hot_warps_b[o];
+            }
         }
-        if (i % 32 == 31 || i + 1 == info->Size()) {
-            const auto is_hot = [](const auto& e) { return e.second > 16; };
-            hot_warps_a += static_cast<int>(std::count_if(lanes_a.begin(), lanes_a.end(), is_hot));
-            hot_warps_b += static_cast<int>(std::count_if(lanes_b.begin(), lanes_b.end(), is_hot));
-            lanes_a.clear();
-            lanes_b.clear();
+        for (const auto& [o, wcnt] : hot_warps_a) {
+            if (wcnt >= 2) {
+                ++blocks_with_merge_a;
+                break;
+            }
+        }
+        for (const auto& [o, wcnt] : hot_warps_b) {
+            if (wcnt >= 2) {
+                ++blocks_with_merge_b;
+                break;
+            }
         }
     }
-    require(hot_warps_a > 0 && hot_warps_b > 0,
-            tag + ": expected both A-side and B-side dominant warps (>16 loaded lanes)");
+    require(blocks_with_merge_a >= 1 && blocks_with_merge_b >= 1,
+            tag + ": expected >=2 qualifying warps for the same owner in the same 256-thread block on BOTH A and B");
 
     const bodyID_t n_owners = static_cast<bodyID_t>(n_clumps + 1);
     const auto fams = solver.GetOwnerFamily(0, n_owners);
     const auto accs = solver.GetOwnerAcc(0, n_owners);
     const auto angs = solver.GetOwnerAngAcc(0, n_owners);
     const auto poss = solver.GetOwnerPosition(0, n_owners);
-    const auto cpu_wrenches = computeCpuOwnerWrenches(info, poss);
+    const auto oriqs = solver.GetOwnerOriQ(0, n_owners);
+    const auto cpu_wrenches = computeCpuOwnerWrenches(info, poss, oriqs);
     require(cpu_wrenches.size() == n_owners, tag + ": expected contacts on wall and all clumps");
 
     const bodyID_t wall_owner = findOwnerOfFamily(fams, 10, tag);
@@ -625,6 +716,78 @@ void runDominantASideClumpTest(bool collect_in_place, MetricMap& metrics) {
     metrics[tag + ".wall_fz"] = static_cast<double>(accs[wall_owner].z) * wall_mass;
     metrics[tag + ".sum_clump_fz"] = sum_clump_fz;
     metrics[tag + ".sum_clump_ty"] = sum_clump_ty;
+}
+
+// Case 3d: Rotated (+90 deg about +Z) asymmetric fixed-pose bodies with anisotropic MOI and independent
+// A_only/B_only forces & torques -> verifies local-frame torque transformation and independent B-side reactions.
+void runRotatedAsymmetricFixedPoseTest(bool collect_in_place, MetricMap& metrics) {
+    const std::string tag = std::string("rot_asym_") + (collect_in_place ? "inplace" : "outofplace");
+
+    DEMSolver solver(1);
+    solver.SetVerbosity("ERROR");
+    solver.InstructBoxDomainDimension(2.0f, 2.0f, 2.0f);
+    solver.SetGravitationalAcceleration(make_float3(0.f, 0.f, 0.f));
+    solver.SetTimeStepSize(1e-5f);
+    solver.SetSynchronizedMode();
+    solver.SetCollectAccRightAfterForceCalc(collect_in_place);
+    solver.SetContactOutputContent({"OWNER", "FORCE", "POINT", "TORQUE"});
+    solver.SetFamilyFixed(1);
+    solver.SetFamilyFixed(10);
+    solver.SetInitBinNumTarget(16);
+    solver.DefineContactForceModel(R"(
+        if (overlapDepth > 0) {
+            force = make_float3(1.f, -2.f, 4.f);
+            A_only_force = make_float3(0.5f, 0.f, 0.f);
+            B_only_force = make_float3(0.f, 3.f, -1.f);
+            A_only_torque = make_float3(0.1f, 0.4f, -0.2f);
+            B_only_torque = make_float3(-0.3f, 0.5f, 0.7f);
+        }
+    )");
+
+    auto mat = solver.LoadMaterial({{"E", 1e7f}, {"nu", 0.3f}, {"CoR", 0.5f}});
+    constexpr float wall_mass = 8.f;
+    const float3 wall_moi = make_float3(1.5f, 2.5f, 3.5f);
+    const float s = std::sqrt(0.5f);
+    const float4 q_rot_z90 = make_float4(0.f, 0.f, s, s);
+
+    auto wall = solver.AddBCPlane(make_float3(0.f, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), mat);
+    wall->SetFamily(10);
+    wall->SetMass(wall_mass);
+    wall->SetMOI(wall_moi);
+    wall->SetInitQuat(q_rot_z90);
+
+    constexpr float sph_mass = 0.5f;
+    const float3 sph_moi = make_float3(0.2f, 0.3f, 0.4f);
+    constexpr float r = 0.005f;
+    auto tpl = solver.LoadClumpType(sph_mass, sph_moi, {r}, {make_float3(0.f)}, mat);
+    auto batch = solver.AddClumps(tpl, {make_float3(0.2f, -0.1f, r - 2e-4f), make_float3(-0.15f, 0.25f, r - 2e-4f)});
+    batch->SetOriQ({q_rot_z90, make_float4(s, 0.f, 0.f, s)});
+    batch->SetFamily(1);
+
+    solver.Initialize();
+    solver.DoDynamicsThenSync(1e-5f);
+
+    const bodyID_t n_owners = 3;
+    const auto fams = solver.GetOwnerFamily(0, n_owners);
+    const auto accs = solver.GetOwnerAcc(0, n_owners);
+    const auto angs = solver.GetOwnerAngAcc(0, n_owners);
+    const auto poss = solver.GetOwnerPosition(0, n_owners);
+    const auto oriqs = solver.GetOwnerOriQ(0, n_owners);
+    const auto info = solver.GetContactDetailedInfo();
+    require(info->Size() == 2, tag + ": expected 2 active rotated contacts");
+    const auto cpu_wrenches = computeCpuOwnerWrenches(info, poss, oriqs);
+
+    const bodyID_t wall_owner = findOwnerOfFamily(fams, 10, tag);
+    for (bodyID_t oid = 0; oid < n_owners; ++oid) {
+        const bool is_wall = (oid == wall_owner);
+        const OwnerWrench w = wrenchFromAcc(accs[oid], angs[oid], is_wall ? wall_mass : sph_mass,
+                                            is_wall ? wall_moi : sph_moi);
+        nearWrench(w, cpu_wrenches.at(oid), tag + " owner " + std::to_string(oid), 1e-4);
+    }
+    const OwnerWrench wall_w = wrenchFromAcc(accs[wall_owner], angs[wall_owner], wall_mass, wall_moi);
+    metrics[tag + ".wall_fy"] = wall_w.force.y;
+    metrics[tag + ".wall_tx_local"] = wall_w.torque.x;
+    metrics[tag + ".wall_ty_local"] = wall_w.torque.y;
 }
 
 // Case 4: Default Frictional & Frictionless Hertzian models across CoR = 0.0, 0.5, 1.0 (verifies logf / sqrtf).
@@ -722,6 +885,35 @@ void checkGolden(const std::filesystem::path& path, const MetricMap& metrics) {
               << std::endl;
 }
 
+struct ScopedTempDir {
+    std::filesystem::path path;
+    ScopedTempDir() {
+        const auto base = std::filesystem::temp_directory_path();
+        std::random_device rd;
+        std::mt19937_64 gen(rd() ^ static_cast<uint64_t>(
+                                       std::chrono::steady_clock::now().time_since_epoch().count()));
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            std::ostringstream name;
+            name << "deme_test_force_red_" << std::hex << gen();
+            const auto candidate = base / name.str();
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec)) {
+                path = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("failed to create unique temporary directory");
+    }
+    ~ScopedTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -731,26 +923,31 @@ int main(int argc, char** argv) {
         if (argc == 3) {
             mode = argv[1];
             golden_path = argv[2];
+            if (mode != "--dump-golden" && mode != "--check-golden") {
+                std::cerr << "Unknown option: " << mode
+                          << "\nUsage: DEMTest_ForceReductionConsistency [--dump-golden FILE | --check-golden FILE]\n";
+                return 2;
+            }
         } else if (argc != 1) {
             std::cerr << "Usage: DEMTest_ForceReductionConsistency [--dump-golden FILE | --check-golden FILE]\n";
             return 2;
         }
 
         runComparatorSelfTests();
+        runOracleSelfTests();
 
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / "deme_test_force_reduction_consistency";
-        std::filesystem::create_directories(tmp_dir);
+        ScopedTempDir tmp_dir;
 
         MetricMap metrics;
 
         for (bool collect_in_place : {false, true}) {
-            runHighFanInFixedWall(tmp_dir, false, collect_in_place, metrics);
-            runHighFanInFixedWall(tmp_dir, true, collect_in_place, metrics);
+            runHighFanInFixedWall(tmp_dir.path, false, collect_in_place, metrics);
+            runHighFanInFixedWall(tmp_dir.path, true, collect_in_place, metrics);
             runSparseMultiOwnerFanIn(collect_in_place, metrics);
             runNoncontiguousMaskTest(collect_in_place, metrics);
             runTorqueOnlyTest(collect_in_place);
             runDominantASideClumpTest(collect_in_place, metrics);
+            runRotatedAsymmetricFixedPoseTest(collect_in_place, metrics);
         }
         // Both collection modes must agree on every recorded metric.
         for (const auto& [key, value] : metrics) {
@@ -771,7 +968,6 @@ int main(int argc, char** argv) {
             checkGolden(golden_path, metrics);
         }
 
-        std::filesystem::remove_all(tmp_dir);
         std::cout << "PASS: DEMTest_ForceReductionConsistency" << std::endl;
         return 0;
     } catch (const std::exception& err) {

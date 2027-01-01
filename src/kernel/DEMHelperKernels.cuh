@@ -712,14 +712,12 @@ inline __device__ unsigned int reduceOwnerAccInWarp(deme::bodyID_t owner, float3
 
         // 5-step bottom-up binary-tree reduction over the arbitrary peer subset `peers`.
         // Within each 2*w-aligned chunk, the lowest active lane in the upper w-half sends its partial sum
-        // to the lowest active lane in the lower w-half. Disjoint peer groups never read across each other.
+        // to the active lanes in the lower w-half. Disjoint peer groups never read across each other.
         #pragma unroll
     for (unsigned int w = 1u; w < DEME_CUDA_WARP_SIZE; w <<= 1u) {
         const unsigned int chunkBase = laneId & ~(2u * w - 1u);
         const unsigned int halfMask = (1u << w) - 1u;
-        const unsigned int loMask = peers & (halfMask << chunkBase);
         const unsigned int hiMask = peers & (halfMask << (chunkBase + w));
-        const unsigned int loLeader = (loMask != 0u) ? static_cast<unsigned int>(__ffs(loMask) - 1) : laneId;
         const unsigned int hiLeader = (hiMask != 0u) ? static_cast<unsigned int>(__ffs(hiMask) - 1) : laneId;
 
         const float3 hiLin = make_float3(__shfl_sync(peers, linAcc.x, hiLeader), __shfl_sync(peers, linAcc.y, hiLeader),
@@ -727,7 +725,9 @@ inline __device__ unsigned int reduceOwnerAccInWarp(deme::bodyID_t owner, float3
         const float3 hiAng = make_float3(__shfl_sync(peers, angAcc.x, hiLeader), __shfl_sync(peers, angAcc.y, hiLeader),
                                          __shfl_sync(peers, angAcc.z, hiLeader));
 
-        if (loMask != 0u && hiMask != 0u && laneId == loLeader) {
+        // Only the first peer in this chunk is read at later stages. Lower lanes can all update
+        // their private sums, saving the search for the first peer in the lower half.
+        if (hiMask != 0u && (laneId & w) == 0u) {
             linAcc += hiLin;
             angAcc += hiAng;
         }
@@ -802,6 +802,7 @@ inline __device__ void atomicAddOwnerAccBlockReduced(deme::DEMDataDT* granData,
                 }
                 float3 sumLin = s_hotLin[i];
                 float3 sumAng = s_hotAng[i];
+                #pragma unroll 1
                 for (unsigned int j = i + 1u; j < numWarps; ++j) {
                     if (s_hotOwner[j] == hotOwner) {
                         sumLin += s_hotLin[j];

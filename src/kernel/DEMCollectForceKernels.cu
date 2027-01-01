@@ -38,8 +38,6 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
     const deme::contactPairs_t myID = blockIdx.x * blockDim.x + threadIdx.x;
     bool valid = false;
     deme::contact_t thisCntType = deme::NOT_A_CONTACT;
-    deme::bodyID_t idPatchA = deme::NULL_BODYID;
-    deme::bodyID_t idPatchB = deme::NULL_BODYID;
     deme::bodyID_t ownerA = deme::NULL_BODYID;
     deme::bodyID_t ownerB = deme::NULL_BODYID;
     float3 forceA = make_float3(0.f, 0.f, 0.f);
@@ -50,8 +48,8 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
     if (myID < n) {
         thisCntType = granData->contactTypePatch[myID];
         if (thisCntType != deme::NOT_A_CONTACT && deme::isSupportedContactType(thisCntType)) {
-            idPatchA = granData->idPatchA[myID];
-            idPatchB = granData->idPatchB[myID];
+            const deme::bodyID_t idPatchA = granData->idPatchA[myID];
+            const deme::bodyID_t idPatchB = granData->idPatchB[myID];
             forceA = granData->contactForcesA[myID];
             forceB = granData->contactForcesB[myID];
             torqueA = granData->contactTorquesA[myID];
@@ -70,7 +68,6 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
         float3 linAcc = make_float3(0.f, 0.f, 0.f);
         float3 angAcc = make_float3(0.f, 0.f, 0.f);
         if (valid) {
-            const deme::bodyID_t idPatch = idPatchA;
             const deme::bodyID_t myOwner = ownerA;
 
             if (!isfinite3(forceA) || !isfinite3(torqueA)) {
@@ -122,7 +119,6 @@ DEME_KERNEL void forceToAcc(deme::DEMSimParams* simParams, deme::DEMDataDT* gran
         float3 linAcc = make_float3(0.f, 0.f, 0.f);
         float3 angAcc = make_float3(0.f, 0.f, 0.f);
         if (valid) {
-            const deme::bodyID_t idPatch = idPatchB;
             deme::bodyID_t myOwner = ownerB;
 
             if (!isfinite3(forceB) || !isfinite3(torqueB)) {
