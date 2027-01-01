@@ -21,8 +21,8 @@ float3 torqueB = B_only_torque;
 
     float3 linAccA = make_float3(0.f, 0.f, 0.f);
     float3 angAccA = make_float3(0.f, 0.f, 0.f);
-    const bool hasForceA = (forceA.x != 0.f || forceA.y != 0.f || forceA.z != 0.f);
-    const bool hasTorqueA = (torqueA.x != 0.f || torqueA.y != 0.f || torqueA.z != 0.f);
+    const bool hasForceA = isNonZero3(forceA);
+    const bool hasTorqueA = isNonZero3(torqueA);
     if (hasForceA) {
         linAccA = forceA / AOwnerMass;
     }
@@ -34,8 +34,7 @@ float3 torqueB = B_only_torque;
         applyOriQToVector3(torqueA, make_float4(-AOriQ.x, -AOriQ.y, -AOriQ.z, AOriQ.w));
         angAccA = (cross(locCPA, myF) + torqueA) / AOwnerMOI;
     }
-    atomicAddOwnerAccWarpReduced(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
-                                 granData->alphaZ, AOwner, linAccA, angAccA);
+    atomicAddOwnerAccWarpReduced(granData, AOwner, linAccA, angAccA);
 }
 
 // Take care of B
@@ -52,8 +51,8 @@ float3 torqueB = B_only_torque;
 
     float3 linAccB = make_float3(0.f, 0.f, 0.f);
     float3 angAccB = make_float3(0.f, 0.f, 0.f);
-    const bool hasForceB = (forceB.x != 0.f || forceB.y != 0.f || forceB.z != 0.f);
-    const bool hasTorqueB = (torqueB.x != 0.f || torqueB.y != 0.f || torqueB.z != 0.f);
+    const bool hasForceB = isNonZero3(forceB);
+    const bool hasTorqueB = isNonZero3(torqueB);
     if (hasForceB) {
         linAccB = forceB / BOwnerMass;
     }
@@ -65,6 +64,5 @@ float3 torqueB = B_only_torque;
         applyOriQToVector3(torqueB, make_float4(-BOriQ.x, -BOriQ.y, -BOriQ.z, BOriQ.w));
         angAccB = (cross(locCPB, myF) + torqueB) / BOwnerMOI;
     }
-    atomicAddOwnerAccWarpReduced(granData->aX, granData->aY, granData->aZ, granData->alphaX, granData->alphaY,
-                                 granData->alphaZ, BOwner, linAccB, angAccB);
+    atomicAddOwnerAccWarpReduced(granData, BOwner, linAccB, angAccB);
 }

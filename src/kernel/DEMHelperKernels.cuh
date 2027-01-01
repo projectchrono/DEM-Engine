@@ -105,6 +105,12 @@ __host__ __device__ bool isfinite3(const T1& v) {
     return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
 }
 
+// Whether any component is non-zero (a NaN component counts as non-zero)
+template <typename T1>
+__host__ __device__ bool isNonZero3(const T1& v) {
+    return v.x != 0.f || v.y != 0.f || v.z != 0.f;
+}
+
 // Integer division that rounds towards -infty
 template <typename T1, typename T2>
 __host__ __device__ T1 div_floor(const T1& a, const T2& b) {
@@ -665,53 +671,50 @@ inline __device__ double float3StorageToDouble(const float3& storage) {
 
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__) || defined(__HIPCC__)
 // Direct non-zero-guarded atomic accumulation of linear and angular acceleration onto an owner.
-inline __device__ void atomicAddOwnerAccDirect(float* aX,
-                                               float* aY,
-                                               float* aZ,
-                                               float* alphaX,
-                                               float* alphaY,
-                                               float* alphaZ,
+inline __device__ void atomicAddOwnerAccDirect(deme::DEMDataDT* granData,
                                                deme::bodyID_t owner,
                                                const float3& linAcc,
                                                const float3& angAcc) {
-    if (linAcc.x != 0.f || linAcc.y != 0.f || linAcc.z != 0.f) {
+    // Read all pointers before the first atomic. The compiler cannot move a load across an atomic, so reading each one
+    // where it is used would make every atomic wait for its own load.
+    float* const aX = granData->aX;
+    float* const aY = granData->aY;
+    float* const aZ = granData->aZ;
+    float* const alphaX = granData->alphaX;
+    float* const alphaY = granData->alphaY;
+    float* const alphaZ = granData->alphaZ;
+    if (isNonZero3(linAcc)) {
         atomicAdd(aX + owner, linAcc.x);
         atomicAdd(aY + owner, linAcc.y);
         atomicAdd(aZ + owner, linAcc.z);
     }
-    if (angAcc.x != 0.f || angAcc.y != 0.f || angAcc.z != 0.f) {
+    if (isNonZero3(angAcc)) {
         atomicAdd(alphaX + owner, angAcc.x);
         atomicAdd(alphaY + owner, angAcc.y);
         atomicAdd(alphaZ + owner, angAcc.z);
     }
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
 // Reduce (linAcc, angAcc) across all active lanes in the current CUDA warp sharing the same `owner`.
 // Uses __activemask() + __match_any_sync() so arbitrary lane divergence, partial tail blocks, and
 // early returns remain deadlock-free under Volta+ independent thread scheduling.
-// Returns true on the single elected leader lane for each owner peer group, with peerCount set to
-// the group size; returns false on non-leader lanes (which have already contributed their values).
-inline __device__ bool reduceOwnerAccInWarp(deme::bodyID_t owner,
-                                            float3& linAcc,
-                                            float3& angAcc,
-                                            unsigned int& peerCount) {
+// Returns the group size on the single elected leader lane for each owner peer group, which then holds
+// the group's sums; returns 0 on non-leader lanes (which have already contributed their values).
+inline __device__ unsigned int reduceOwnerAccInWarp(deme::bodyID_t owner, float3& linAcc, float3& angAcc) {
     const unsigned int active = __activemask();
     const unsigned int peers = __match_any_sync(active, owner);
-    const unsigned int flatTid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
-    const unsigned int laneId = flatTid & 31u;
-    const unsigned int selfBit = 1u << laneId;
-    peerCount = static_cast<unsigned int>(__popc(peers));
+    const unsigned int laneId = threadIdx.x % DEME_CUDA_WARP_SIZE;
 
-    if (peers == selfBit) {
-        return true;
+    if (peers == (1u << laneId)) {
+        return 1u;
     }
 
-    // 5-step bottom-up binary-tree reduction over the arbitrary peer subset `peers`.
-    // Within each 2*w-aligned chunk, the lowest active lane in the upper w-half sends its partial sum
-    // to the lowest active lane in the lower w-half. Disjoint peer groups never read across each other.
-    #pragma unroll
-    for (unsigned int w = 1u; w < 32u; w <<= 1u) {
+        // 5-step bottom-up binary-tree reduction over the arbitrary peer subset `peers`.
+        // Within each 2*w-aligned chunk, the lowest active lane in the upper w-half sends its partial sum
+        // to the lowest active lane in the lower w-half. Disjoint peer groups never read across each other.
+        #pragma unroll
+    for (unsigned int w = 1u; w < DEME_CUDA_WARP_SIZE; w <<= 1u) {
         const unsigned int chunkBase = laneId & ~(2u * w - 1u);
         const unsigned int halfMask = (1u << w) - 1u;
         const unsigned int loMask = peers & (halfMask << chunkBase);
@@ -719,53 +722,102 @@ inline __device__ bool reduceOwnerAccInWarp(deme::bodyID_t owner,
         const unsigned int loLeader = (loMask != 0u) ? static_cast<unsigned int>(__ffs(loMask) - 1) : laneId;
         const unsigned int hiLeader = (hiMask != 0u) ? static_cast<unsigned int>(__ffs(hiMask) - 1) : laneId;
 
-        const float sx = __shfl_sync(peers, linAcc.x, hiLeader);
-        const float sy = __shfl_sync(peers, linAcc.y, hiLeader);
-        const float sz = __shfl_sync(peers, linAcc.z, hiLeader);
-        const float ax = __shfl_sync(peers, angAcc.x, hiLeader);
-        const float ay = __shfl_sync(peers, angAcc.y, hiLeader);
-        const float az = __shfl_sync(peers, angAcc.z, hiLeader);
+        const float3 hiLin = make_float3(__shfl_sync(peers, linAcc.x, hiLeader), __shfl_sync(peers, linAcc.y, hiLeader),
+                                         __shfl_sync(peers, linAcc.z, hiLeader));
+        const float3 hiAng = make_float3(__shfl_sync(peers, angAcc.x, hiLeader), __shfl_sync(peers, angAcc.y, hiLeader),
+                                         __shfl_sync(peers, angAcc.z, hiLeader));
 
         if (loMask != 0u && hiMask != 0u && laneId == loLeader) {
-            linAcc.x += sx;
-            linAcc.y += sy;
-            linAcc.z += sz;
-            angAcc.x += ax;
-            angAcc.y += ay;
-            angAcc.z += az;
+            linAcc += hiLin;
+            angAcc += hiAng;
         }
     }
 
     const unsigned int leader = static_cast<unsigned int>(__ffs(peers) - 1);
-    return (laneId == leader);
+    return (laneId == leader) ? static_cast<unsigned int>(__popc(peers)) : 0u;
 }
-#endif
+    #endif
 
 // Uniform warp-reduced atomic acceleration accumulation (applies identically to all owners:
 // dynamic or fixed, tracked or untracked). Skips zero contributions and coalesces high fan-in
 // contacts within each warp before issuing global atomicAdd.
-inline __device__ void atomicAddOwnerAccWarpReduced(float* aX,
-                                                    float* aY,
-                                                    float* aZ,
-                                                    float* alphaX,
-                                                    float* alphaY,
-                                                    float* alphaZ,
+inline __device__ void atomicAddOwnerAccWarpReduced(deme::DEMDataDT* granData,
                                                     deme::bodyID_t owner,
                                                     float3 linAcc,
                                                     float3 angAcc) {
-    const bool hasLin = (linAcc.x != 0.f || linAcc.y != 0.f || linAcc.z != 0.f);
-    const bool hasAng = (angAcc.x != 0.f || angAcc.y != 0.f || angAcc.z != 0.f);
-    if (!hasLin && !hasAng) {
+    if (!isNonZero3(linAcc) && !isNonZero3(angAcc)) {
         return;
     }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    unsigned int peerCount = 1u;
-    if (!reduceOwnerAccInWarp(owner, linAcc, angAcc, peerCount)) {
+    #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    if (reduceOwnerAccInWarp(owner, linAcc, angAcc) == 0u) {
         return;
     }
-#endif
-    atomicAddOwnerAccDirect(aX, aY, aZ, alphaX, alphaY, alphaZ, owner, linAcc, angAcc);
+    #endif
+    atomicAddOwnerAccDirect(granData, owner, linAcc, angAcc);
+}
+
+// Same accumulation with a second, block-level stage: an owner that fills most of a warp is staged in shared
+// memory and merged across the block, so up to 256+ contacts collapse onto a single atomicAdd.
+// Every thread of a (1-D) block must call this; threads without a contribution pass zeros.
+inline __device__ void atomicAddOwnerAccBlockReduced(deme::DEMDataDT* granData,
+                                                     deme::bodyID_t owner,
+                                                     float3 linAcc,
+                                                     float3 angAcc) {
+    #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    // Shared staging table for warp-dominant hot owners (more than half of the warp's lanes match;
+    // by the pigeonhole principle at most one owner per warp can exceed half the warp).
+    constexpr unsigned int MAX_WARPS = DEME_MAX_THREADS_PER_BLOCK / DEME_CUDA_WARP_SIZE;
+    __shared__ deme::bodyID_t s_hotOwner[MAX_WARPS];
+    __shared__ float3 s_hotLin[MAX_WARPS];
+    __shared__ float3 s_hotAng[MAX_WARPS];
+    const unsigned int warpId = threadIdx.x / DEME_CUDA_WARP_SIZE;
+
+    // Until the block barrier below, a warp only touches its own slot, so a warp barrier orders reset and staging.
+    if (threadIdx.x % DEME_CUDA_WARP_SIZE == 0u) {
+        s_hotOwner[warpId] = deme::NULL_BODYID;
+    }
+    __syncwarp();
+
+    bool stagedHot = false;
+    if (isNonZero3(linAcc) || isNonZero3(angAcc)) {
+        const unsigned int peerCount = reduceOwnerAccInWarp(owner, linAcc, angAcc);
+        if (peerCount > DEME_CUDA_WARP_SIZE / 2) {
+            s_hotOwner[warpId] = owner;
+            s_hotLin[warpId] = linAcc;
+            s_hotAng[warpId] = angAcc;
+            stagedHot = true;
+        } else if (peerCount > 0u) {
+            atomicAddOwnerAccDirect(granData, owner, linAcc, angAcc);
+        }
+    }
+
+    if (__syncthreads_or(stagedHot)) {
+        if (threadIdx.x == 0u) {
+            const unsigned int numWarps = (blockDim.x + DEME_CUDA_WARP_SIZE - 1) / DEME_CUDA_WARP_SIZE;
+            for (unsigned int i = 0u; i < numWarps; ++i) {
+                const deme::bodyID_t hotOwner = s_hotOwner[i];
+                if (hotOwner == deme::NULL_BODYID) {
+                    continue;
+                }
+                float3 sumLin = s_hotLin[i];
+                float3 sumAng = s_hotAng[i];
+                for (unsigned int j = i + 1u; j < numWarps; ++j) {
+                    if (s_hotOwner[j] == hotOwner) {
+                        sumLin += s_hotLin[j];
+                        sumAng += s_hotAng[j];
+                        s_hotOwner[j] = deme::NULL_BODYID;
+                    }
+                }
+                atomicAddOwnerAccDirect(granData, hotOwner, sumLin, sumAng);
+            }
+        }
+        // The next call resets the table, so wait until thread 0 has finished reading it.
+        __syncthreads();
+    }
+    #else
+    atomicAddOwnerAccDirect(granData, owner, linAcc, angAcc);
+    #endif
 }
 #endif  // defined(__CUDACC__) || defined(__CUDACC_RTC__) || defined(__HIPCC__)
 

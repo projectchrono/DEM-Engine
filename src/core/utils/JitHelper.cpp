@@ -43,7 +43,8 @@ constexpr uint64_t kFNVOffset = 0xcbf29ce484222325ULL;
 constexpr uint64_t kFNVPrime = 0x100000001b3ULL;
 // Bump when runtime-included headers change ABI or behavior without a release-version change.
 // Revision 4 removes area-mode/validity state and validates the explicit rolling-length contract in JIT kernels.
-constexpr unsigned int kJitCacheVersion = 4;
+// Revision 5 adds warp-level owner acceleration reduction helpers in DEMHelperKernels.cuh.
+constexpr unsigned int kJitCacheVersion = 5;
 
 constexpr int getCudaVersion() {
 #ifdef CUDA_VERSION
