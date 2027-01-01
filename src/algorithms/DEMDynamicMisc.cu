@@ -119,75 +119,59 @@ void getContactForcesConcerningOwners(float3* d_points,
 // Patch-based fused CSR contact aggregation for mesh contact correction
 ////////////////////////////////////////////////////////////////////////////////
 
-__global__ void buildPatchPrimOffsets_impl(const contactPairs_t* geomToPatchMap,
-                                           contactPairs_t* patchPrimOffsets,
-                                           contactPairs_t nPrim,
-                                           contactPairs_t nPatch) {
+__global__ void buildPatchPrimOffsetsAndMetadata_impl(const contactPairs_t* geomToPatchMap,
+                                                      const contact_t* contactTypePrimitive,
+                                                      const contactPairs_t* typeStartOffsetsPrimitive,
+                                                      size_t numExistingTypes,
+                                                      contactPairs_t nPrim,
+                                                      contactPairs_t nPatch,
+                                                      contactPairs_t blockKernelThreshold,
+                                                      contactPairs_t* patchPrimOffsets,
+                                                      contactPairs_t* unpackMetaOut) {
     const contactPairs_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < nPrim) {
         const contactPairs_t p = geomToPatchMap[i];
         if (i == 0 || geomToPatchMap[i - 1] != p) {
             patchPrimOffsets[p] = i;
+            // Patch p owns strictly more than blockKernelThreshold primitives iff index (i + blockKernelThreshold)
+            // is in bounds and still maps to p (geomToPatchMap is non-decreasing and dense).
+            if (nPrim - i > blockKernelThreshold && geomToPatchMap[i + blockKernelThreshold] == p) {
+                const int slot = meshContactSlot(contactTypePrimitive[i]);
+                if (slot >= 0) {
+                    atomicExch(&unpackMetaOut[slot], 1u);
+                }
+            }
         }
         if (i + 1 == nPrim) {
             patchPrimOffsets[nPatch] = nPrim;
         }
     }
+    // Both kT grouping routes number patches densely in contact-type order, so the first primitive of each active
+    // type maps directly to that type's starting patch offset.
+    if (i < numExistingTypes) {
+        unpackMetaOut[NUM_MESH_CONTACT_TYPES + i] = geomToPatchMap[typeStartOffsetsPrimitive[i]];
+    }
 }
 
-void buildPatchPrimOffsets(const contactPairs_t* geomToPatchMap,
-                           contactPairs_t* patchPrimOffsets,
-                           contactPairs_t nPrim,
-                           contactPairs_t nPatch,
-                           cudaStream_t& this_stream) {
+void buildPatchPrimOffsetsAndMetadata(const contactPairs_t* geomToPatchMap,
+                                      const contact_t* contactTypePrimitive,
+                                      const contactPairs_t* typeStartOffsetsPrimitive,
+                                      size_t numExistingTypes,
+                                      contactPairs_t nPrim,
+                                      contactPairs_t nPatch,
+                                      contactPairs_t* patchPrimOffsets,
+                                      contactPairs_t* unpackMetaOut,
+                                      cudaStream_t& this_stream,
+                                      contactPairs_t blockKernelThreshold) {
+    DEME_GPU_CALL_ASYNC(
+        cudaMemsetAsync(unpackMetaOut, 0, NUM_MESH_CONTACT_TYPES * sizeof(contactPairs_t), this_stream), this_stream);
     if (nPrim == 0 || nPatch == 0) {
         return;
     }
     const size_t blocks_needed = (nPrim + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-    buildPatchPrimOffsets_impl<<<blocks_needed, DEME_MAX_THREADS_PER_BLOCK, 0, this_stream>>>(
-        geomToPatchMap, patchPrimOffsets, nPrim, nPatch);
-    DEME_GPU_DEBUG_SYNC(this_stream);
-}
-
-__global__ void computeMaxPrimsPerPatchByType_impl(const contactPairs_t* patchPrimOffsets,
-                                                   const contact_t* contactTypePatch,
-                                                   contactPairs_t nPatch,
-                                                   contactPairs_t* maxPrimsByMeshType) {
-    __shared__ contactPairs_t s_max[NUM_MESH_CONTACT_TYPES];
-    if (threadIdx.x < NUM_MESH_CONTACT_TYPES) {
-        s_max[threadIdx.x] = 0;
-    }
-    __syncthreads();
-
-    const contactPairs_t p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < nPatch) {
-        const int slot = meshContactSlot(contactTypePatch[p]);
-        if (slot >= 0) {
-            const contactPairs_t len = patchPrimOffsets[p + 1] - patchPrimOffsets[p];
-            atomicMax(&s_max[slot], len);
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x < NUM_MESH_CONTACT_TYPES && s_max[threadIdx.x] > 0) {
-        atomicMax(&maxPrimsByMeshType[threadIdx.x], s_max[threadIdx.x]);
-    }
-}
-
-void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
-                                   const contact_t* contactTypePatch,
-                                   contactPairs_t nPatch,
-                                   contactPairs_t* maxPrimsByMeshType,
-                                   cudaStream_t& this_stream) {
-    DEME_GPU_CALL_ASYNC(
-        cudaMemsetAsync(maxPrimsByMeshType, 0, NUM_MESH_CONTACT_TYPES * sizeof(contactPairs_t), this_stream),
-        this_stream);
-    if (nPatch == 0) {
-        return;
-    }
-    const size_t blocks_needed = (nPatch + DEME_MAX_THREADS_PER_BLOCK - 1) / DEME_MAX_THREADS_PER_BLOCK;
-    computeMaxPrimsPerPatchByType_impl<<<blocks_needed, DEME_MAX_THREADS_PER_BLOCK, 0, this_stream>>>(
-        patchPrimOffsets, contactTypePatch, nPatch, maxPrimsByMeshType);
+    buildPatchPrimOffsetsAndMetadata_impl<<<blocks_needed, DEME_MAX_THREADS_PER_BLOCK, 0, this_stream>>>(
+        geomToPatchMap, contactTypePrimitive, typeStartOffsetsPrimitive, numExistingTypes, nPrim, nPatch,
+        blockKernelThreshold, patchPrimOffsets, unpackMetaOut);
     DEME_GPU_DEBUG_SYNC(this_stream);
 }
 
@@ -365,7 +349,29 @@ __device__ __forceinline__ void writePatchResult(const DEMDataDT* granData,
     }
 }
 
-// One thread per patch, for patches with few primitives.
+// Serial aggregation for a single patch [beg, end). Reused by both the 1-thread-per-patch kernel and
+// short patches inside the 1-block-per-patch kernel so reduction order depends only on each patch's own size.
+__device__ __forceinline__ void aggregatePatchSerial(const DEMDataDT* granData,
+                                                     contactPairs_t localPatchIdx,
+                                                     contactPairs_t beg,
+                                                     contactPairs_t end,
+                                                     contactPairs_t startOffsetPrimitive,
+                                                     double* finalAreas,
+                                                     float3* finalNormals,
+                                                     double* finalPenetrations,
+                                                     double3* finalContactPoints,
+                                                     double* primitiveWeightsOut,
+                                                     double* patchWeightsOut) {
+    const PatchVote vote = votePrimitives(granData, beg, end, 1);
+    float3 votedNormal;
+    const bool hasVotedNormal = getVotedNormal(vote, end - beg, votedNormal);
+    const PatchTotals totals = projectPrimitives(granData, beg, end, 1, hasVotedNormal, votedNormal,
+                                                 startOffsetPrimitive, primitiveWeightsOut);
+    writePatchResult(granData, localPatchIdx, vote, totals, votedNormal, finalAreas, finalNormals, finalPenetrations,
+                     finalContactPoints, patchWeightsOut);
+}
+
+// One thread per patch, for batches whose patches are all at or below the serial threshold.
 __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
                                                   const contactPairs_t* patchPrimOffsets,
                                                   contactPairs_t startOffsetPrimitive,
@@ -386,13 +392,8 @@ __global__ void aggregatePatchContactsThread_impl(DEMDataDT* granData,
     const contactPairs_t beg = patchPrimOffsets[patchIdx];
     const contactPairs_t end = patchPrimOffsets[patchIdx + 1];
 
-    const PatchVote vote = votePrimitives(granData, beg, end, 1);
-    float3 votedNormal;
-    const bool hasVotedNormal = getVotedNormal(vote, end - beg, votedNormal);
-    const PatchTotals totals = projectPrimitives(granData, beg, end, 1, hasVotedNormal, votedNormal,
-                                                 startOffsetPrimitive, primitiveWeightsOut);
-    writePatchResult(granData, localPatchIdx, vote, totals, votedNormal, finalAreas, finalNormals, finalPenetrations,
-                     finalContactPoints, patchWeightsOut);
+    aggregatePatchSerial(granData, localPatchIdx, beg, end, startOffsetPrimitive, finalAreas, finalNormals,
+                         finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
 }
 
 // Combine two partial results of the same patch.
@@ -425,12 +426,15 @@ __device__ __forceinline__ void reduceAcrossBlock(T* s_partial, unsigned int tid
     }
 }
 
-// One block per patch, for patches with many primitives: each thread takes every BLOCK_THREADS-th primitive.
+// One block per patch, for batches containing at least one large patch (> serialFallbackThreshold).
+// Short patches (end - beg <= serialFallbackThreshold) execute the exact serial path on thread 0 and return before
+// either shared-memory tree reduction, preserving per-patch reduction-order invariance across batches.
 template <unsigned int BLOCK_THREADS>
 __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
                                                  const contactPairs_t* patchPrimOffsets,
                                                  contactPairs_t startOffsetPrimitive,
                                                  contactPairs_t startOffsetPatch,
+                                                 contactPairs_t serialFallbackThreshold,
                                                  double* finalAreas,
                                                  float3* finalNormals,
                                                  double* finalPenetrations,
@@ -442,6 +446,14 @@ __global__ void aggregatePatchContactsBlock_impl(DEMDataDT* granData,
     const contactPairs_t patchIdx = startOffsetPatch + localPatchIdx;
     const contactPairs_t beg = patchPrimOffsets[patchIdx];
     const contactPairs_t end = patchPrimOffsets[patchIdx + 1];
+
+    if (end - beg <= serialFallbackThreshold) {
+        if (tid == 0) {
+            aggregatePatchSerial(granData, localPatchIdx, beg, end, startOffsetPrimitive, finalAreas, finalNormals,
+                                 finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
+        }
+        return;
+    }
 
     __shared__ PatchVote s_vote[BLOCK_THREADS];
     __shared__ PatchTotals s_totals[BLOCK_THREADS];
@@ -466,7 +478,7 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
                                  contactPairs_t startOffsetPrimitive,
                                  contactPairs_t startOffsetPatch,
                                  contactPairs_t countPatch,
-                                 contactPairs_t maxPrimsPerPatch,
+                                 bool hasLargePatch,
                                  double* finalAreas,
                                  float3* finalNormals,
                                  double* finalPenetrations,
@@ -474,11 +486,11 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
                                  double* primitiveWeightsOut,
                                  double* patchWeightsOut,
                                  cudaStream_t& this_stream,
-                                 contactPairs_t blockKernelThreshold) {
+                                 contactPairs_t serialFallbackThreshold) {
     if (countPatch == 0) {
         return;
     }
-    if (maxPrimsPerPatch <= blockKernelThreshold) {
+    if (!hasLargePatch) {
         constexpr unsigned int THREADS = 256;
         const size_t blocks_needed = (countPatch + THREADS - 1) / THREADS;
         aggregatePatchContactsThread_impl<<<blocks_needed, THREADS, 0, this_stream>>>(
@@ -487,8 +499,8 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
     } else {
         constexpr unsigned int BLOCK_THREADS = 128;
         aggregatePatchContactsBlock_impl<BLOCK_THREADS><<<countPatch, BLOCK_THREADS, 0, this_stream>>>(
-            granData, patchPrimOffsets, startOffsetPrimitive, startOffsetPatch, finalAreas, finalNormals,
-            finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
+            granData, patchPrimOffsets, startOffsetPrimitive, startOffsetPatch, serialFallbackThreshold, finalAreas,
+            finalNormals, finalPenetrations, finalContactPoints, primitiveWeightsOut, patchWeightsOut);
     }
     DEME_GPU_DEBUG_SYNC(this_stream);
 }

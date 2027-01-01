@@ -657,7 +657,7 @@ void DEMDynamicThread::allocateGPUArrays(size_t nOwnerBodies,
     DEME_DUAL_ARRAY_RESIZE(existingContactTypes, NUM_SUPPORTED_CONTACT_TYPES + 1, NOT_A_CONTACT);
     DEME_DUAL_ARRAY_RESIZE(typeStartOffsetsPrimitive, NUM_SUPPORTED_CONTACT_TYPES + 1, 0);
     DEME_DUAL_ARRAY_RESIZE(typeStartOffsetsPatch, NUM_SUPPORTED_CONTACT_TYPES + 1, 0);
-    DEME_DUAL_ARRAY_RESIZE(patchMaxPrimsByMeshType, NUM_MESH_CONTACT_TYPES, 0);
+    DEME_DUAL_ARRAY_RESIZE(patchUnpackMeta, PATCH_UNPACK_META_MAX_SIZE, 0);
 
     // You know what, let's not init dT's buffers, since kT will change it when needed anyway. Besides, changing it here
     // will cause problems in the case of a re-init-ed simulation with more clumps added to system, since we may
@@ -3051,11 +3051,10 @@ inline void DEMDynamicThread::dispatchPatchBasedForceCorrections(
                     (double*)solverScratchSpace.allocateTempVector("totalWeights", countPatch * sizeof(double));
             }
 
-            const contactPairs_t maxPrimsPerPatch = patchMaxPrimsByMeshType[meshSlot];
+            const bool hasLargePatch = (patchUnpackMeta[meshSlot] != 0);
             aggregatePatchContactsFused(&granData, patchPrimOffsets.data(), startOffsetPrimitive, startOffsetPatch,
-                                        countPatch, maxPrimsPerPatch, finalAreas, finalNormals,
-                                        finalPenetrations.data(), finalContactPoints, primitiveWeights, totalWeights,
-                                        streamInfo.stream);
+                                        countPatch, hasLargePatch, finalAreas, finalNormals, finalPenetrations.data(),
+                                        finalContactPoints, primitiveWeights, totalWeights, streamInfo.stream);
 
             // Now we have:
             // - finalAreas: final contact area per patch pair (countPatch elements)
@@ -3358,15 +3357,9 @@ inline void DEMDynamicThread::unpack_impl() {
     //     entry.second.second);
     // }
 
-    // Now for patch-based contacts, we do the same thing. Note the unique types herein will be the same as thosein.
-    cubRunLengthEncode<contact_t, contactPairs_t>(granData->contactTypePatch, existingContactTypes.device(), typeCounts,
-                                                  solverScratchSpace.getDualStructDevice("numExistingTypes"),
-                                                  *solverScratchSpace.numContacts, streamInfo.stream,
-                                                  solverScratchSpace);
-    cubPrefixScan<contactPairs_t, contactPairs_t>(typeCounts, typeStartOffsetsPatch.device(), m_numExistingTypes,
-                                                  streamInfo.stream, solverScratchSpace);
-
-    // Build CSR patch -> primitive range offsets once per kT contact-list update, only when mesh contacts exist.
+    // Build CSR patch -> primitive range offsets, per-mesh-type >64 flags, and patch type start offsets in one
+    // kernel + one stream-ordered metadata readback when mesh contacts are present. Non-mesh and empty contact
+    // updates bypass all CSR work and preserve the existing path unchanged.
     const contactPairs_t nPrim = static_cast<contactPairs_t>(*solverScratchSpace.numPrimitiveContacts);
     const contactPairs_t nPatch = static_cast<contactPairs_t>(*solverScratchSpace.numContacts);
     bool hasMeshContacts = false;
@@ -3378,24 +3371,36 @@ inline void DEMDynamicThread::unpack_impl() {
             }
         }
     }
+    typeStartCountPatchMap.SetAll({0, 0});
     if (hasMeshContacts) {
         DEME_DEVICE_ARRAY_RESIZE(patchPrimOffsets, nPatch + 1);
-        buildPatchPrimOffsets(granData->geomToPatchMap, patchPrimOffsets.data(), nPrim, nPatch, streamInfo.stream);
-        computeMaxPrimsPerPatchByType(patchPrimOffsets.data(), granData->contactTypePatch, nPatch,
-                                      patchMaxPrimsByMeshType.device(), streamInfo.stream);
-        patchMaxPrimsByMeshType.toHostAsync(streamInfo.stream);
-    }
-
-    typeStartOffsetsPatch.toHost();
-    if (hasMeshContacts) {
+        buildPatchPrimOffsetsAndMetadata(granData->geomToPatchMap, granData->contactTypePrimitive,
+                                         typeStartOffsetsPrimitive.device(), m_numExistingTypes, nPrim, nPatch,
+                                         patchPrimOffsets.data(), patchUnpackMeta.device(), streamInfo.stream);
+        patchUnpackMeta.toHostAsync(streamInfo.stream, 0, NUM_MESH_CONTACT_TYPES + m_numExistingTypes);
         DEME_GPU_CALL(cudaStreamSynchronize(streamInfo.stream));
-    }
-    typeStartCountPatchMap.SetAll({0, 0});
-    for (size_t i = 0; i < m_numExistingTypes; i++) {
-        typeStartCountPatchMap[existingContactTypes[i]] = std::make_pair(
-            typeStartOffsetsPatch[i], (i + 1 < m_numExistingTypes ? typeStartOffsetsPatch[i + 1]
-                                                                  : (contactPairs_t)*solverScratchSpace.numContacts) -
-                                          typeStartOffsetsPatch[i]);
+        for (size_t i = 0; i < m_numExistingTypes; i++) {
+            const contactPairs_t start = patchUnpackMeta[NUM_MESH_CONTACT_TYPES + i];
+            const contactPairs_t next =
+                (i + 1 < m_numExistingTypes) ? patchUnpackMeta[NUM_MESH_CONTACT_TYPES + i + 1] : nPatch;
+            typeStartCountPatchMap[existingContactTypes[i]] = std::make_pair(start, next - start);
+        }
+    } else {
+        // Non-mesh or empty contact batch: keep existing patch type RLE + scan with zero extra CSR GPU work.
+        cubRunLengthEncode<contact_t, contactPairs_t>(granData->contactTypePatch, existingContactTypes.device(),
+                                                      typeCounts,
+                                                      solverScratchSpace.getDualStructDevice("numExistingTypes"),
+                                                      *solverScratchSpace.numContacts, streamInfo.stream,
+                                                      solverScratchSpace);
+        cubPrefixScan<contactPairs_t, contactPairs_t>(typeCounts, typeStartOffsetsPatch.device(), m_numExistingTypes,
+                                                      streamInfo.stream, solverScratchSpace);
+        typeStartOffsetsPatch.toHost();
+        for (size_t i = 0; i < m_numExistingTypes; i++) {
+            typeStartCountPatchMap[existingContactTypes[i]] = std::make_pair(
+                typeStartOffsetsPatch[i], (i + 1 < m_numExistingTypes ? typeStartOffsetsPatch[i + 1]
+                                                                      : (contactPairs_t)*solverScratchSpace.numContacts) -
+                                              typeStartOffsetsPatch[i]);
+        }
     }
 
     solverScratchSpace.finishUsingTempVector("typeCounts");

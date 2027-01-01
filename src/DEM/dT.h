@@ -106,9 +106,10 @@ class DEMDynamicThread {
     // CSR offsets mapping each patch contact p in [0, nPatch) to its contiguous primitive range
     // [patchPrimOffsets[p], patchPrimOffsets[p + 1]) in granData->geomToPatchMap. Rebuilt on kT unpack.
     DeviceArray<contactPairs_t> patchPrimOffsets = DeviceArray<contactPairs_t>(&m_approxDeviceBytesUsed);
-    // Max primitive contacts per patch for each mesh contact type, indexed by meshContactSlot(). Only valid for types
-    // that the current contact list contains.
-    DualArray<contactPairs_t> patchMaxPrimsByMeshType;
+    // Packed unpack metadata read back in one stream-ordered transfer on mesh-contact unpacks:
+    //   [0 .. NUM_MESH_CONTACT_TYPES - 1]                         : per-mesh-type hasLargePatch (>64) flag
+    //   [NUM_MESH_CONTACT_TYPES .. NUM_MESH_CONTACT_TYPES + n - 1]: gathered patch type start offsets
+    DualArray<contactPairs_t> patchUnpackMeta;
 
     // Per-triangle max tri-tri penetration values to be sent to kT
     DeviceArray<float> maxTriTriPenetration = DeviceArray<float>(&m_approxDeviceBytesUsed);

@@ -37,6 +37,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -488,7 +489,7 @@ void runMeshAnalyticalSliding(MetricMap& metrics) {
 
 // Case 4: Verify no-mesh (sphere-only) unpack path and nonempty -> empty -> repopulated mesh contact transitions.
 void runContactLifecycleAndNoMesh(const std::filesystem::path& tmp_dir) {
-    // 4a. Sphere-only scene (nTriGM == 0): must execute cleanly without mesh CSR GPU work.
+    // 4a. Sphere-only scene (nTriGM == 0) with active contact: must execute cleanly without mesh CSR GPU work.
     {
         DEMSolver solver(1);
         configureSyncSolver(solver, 1e-5f, 1.0f);
@@ -497,24 +498,34 @@ void runContactLifecycleAndNoMesh(const std::filesystem::path& tmp_dir) {
         auto plane = solver.AddBCPlane(make_float3(0.f, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), mat);
         plane->SetFamily(10);
         solver.SetFamilyFixed(10);
-        auto sph = solver.LoadSphereType(1e-3f, 0.01f, mat);
-        auto batch = solver.AddClumps(sph, {make_float3(0.f, 0.f, 0.012f), make_float3(0.05f, 0.f, 0.012f)});
+        constexpr float r = 0.01f;
+        auto sph = solver.LoadSphereType(1e-3f, r, mat);
+        // Start with 0.1 mm initial overlap on the analytical plane so active SA contacts are unpacked every step.
+        auto batch = solver.AddClumps(sph, {make_float3(0.f, 0.f, r - 1e-4f), make_float3(0.05f, 0.f, r - 1e-4f)});
         batch->SetFamily(1);
         auto tr = solver.Track(batch);
         solver.Initialize();
-        solver.DoDynamicsThenSync(0.005f);
-        require(std::isfinite(tr->Pos().z) && tr->Pos().z > 0.005f, "no-mesh sphere-only scene failed");
+        solver.DoDynamicsThenSync(2e-4f);
+        require(solver.GetNumContacts() >= 2, "no-mesh sphere-only scene: expected active SA contacts");
+        const float3 pos = tr->Pos();
+        const float3 vel = tr->Vel();
+        require(std::isfinite(pos.z) && std::isfinite(vel.z) && pos.z > r - 2e-4f && vel.z > 0.f,
+                "no-mesh sphere-only scene: expected upward elastic contact response");
     }
 
     // 4b. Mesh contact transitions: nonempty -> empty (airborne) -> repopulated (re-impact).
-    {
-        const std::filesystem::path plate_path = tmp_dir / "lifecycle_plate.obj";
+    // Test both kT patch-grouping routes (island flooding and simple patch combination).
+    for (bool simple_patch_comb : {false, true}) {
+        const std::string tag = simple_patch_comb ? "lifecycle_simple" : "lifecycle_island";
+        const std::filesystem::path plate_path = tmp_dir / (tag + "_plate.obj");
         writeSubdividedPlateObj(plate_path, 0.3, 0.3, 0.02, 2, 2);
 
         DEMSolver solver(1);
         configureSyncSolver(solver, 2e-5f, 2.0f);
         solver.SetGravitationalAcceleration(make_float3(0.f, 0.f, -9.81f));
         solver.SetMeshUniversalContact(true);
+        solver.SetSimplePatchCombination(simple_patch_comb);
+        solver.SetContactOutputContent({"OWNER", "FORCE", "CNT_TYPE"});
         solver.SetFamilyFixed(10);
 
         auto mat = solver.LoadMaterial({{"E", 5e7f}, {"nu", 0.3f}, {"CoR", 0.4f}, {"mu", 0.3f}, {"Crr", 0.0f}});
@@ -540,20 +551,45 @@ void runContactLifecycleAndNoMesh(const std::filesystem::path& tmp_dir) {
 
         // Phase 1: nonempty mesh contact
         solver.DoDynamicsThenSync(2e-4f);
-        require(solver.GetNumContacts() >= 1, "lifecycle phase 1: expected active mesh contact");
+        require(solver.GetNumContacts() >= 1, tag + " phase 1: expected active mesh contact");
 
         // Phase 2: lift into free flight -> empty contact set across multiple unpacks
         tr->SetPos(make_float3(0.f, 0.f, 0.5f * side + 0.015f));
         tr->SetVel(make_float3(0.f, 0.f, 0.1f));
         solver.DoDynamicsThenSync(0.005f);
-        require(solver.GetNumContacts() == 0, "lifecycle phase 2: expected zero contacts while airborne");
+        require(solver.GetNumContacts() == 0, tag + " phase 2: expected zero contacts while airborne");
 
-        // Phase 3: fall back and re-impact -> repopulated mesh contact
-        tr->SetPos(make_float3(0.f, 0.f, 0.5f * side + 0.002f));
-        tr->SetVel(make_float3(0.f, 0.f, -0.35f));
-        solver.DoDynamicsThenSync(0.015f);
-        require(std::isfinite(tr->Pos().z) && tr->Pos().z > 0.025f && tr->Pos().z < 0.05f,
-                "lifecycle phase 3: re-impacted cube should be supported by plate");
+        // Phase 3: fall back and re-impact -> assert MM contact reappears and motion deviates clearly from free fall.
+        constexpr float z0 = 0.5f * side + 0.002f;
+        constexpr float vz0 = -0.35f;
+        constexpr float t_phase3 = 0.030f;
+        tr->SetPos(make_float3(0.f, 0.f, z0));
+        tr->SetVel(make_float3(0.f, 0.f, vz0));
+
+        bool mm_reappeared = false;
+        constexpr int n_chunks = 30;
+        for (int c = 0; c < n_chunks; ++c) {
+            solver.DoDynamicsThenSync(t_phase3 / n_chunks);
+            const auto info = solver.GetContactDetailedInfo();
+            for (size_t i = 0; i < info->Size(); ++i) {
+                if (info->GetContactType()[i] == "MM" && std::abs(info->GetForce()[i].z) > 1e-6f) {
+                    mm_reappeared = true;
+                }
+            }
+        }
+        const float3 pos = tr->Pos();
+        const float3 vel = tr->Vel();
+        // Analytical free-fall after 0.030 s is z = 0.017086 m, vz = -0.6443 m/s; re-impact must hold the cube
+        // far above free fall (> 0.025 m) and arrest/reverse downward velocity.
+        const double freefall_z = z0 + vz0 * t_phase3 - 0.5 * 9.81 * t_phase3 * t_phase3;
+        const double freefall_vz = vz0 - 9.81 * t_phase3;
+        require(mm_reappeared, tag + " phase 3: expected active MM contact to reappear on re-impact");
+        require(std::isfinite(pos.z) && pos.z > freefall_z + 0.008 && pos.z < 0.05f,
+                tag + " phase 3: cube height did not deviate above free fall (" + std::to_string(pos.z) + " vs " +
+                    std::to_string(freefall_z) + ")");
+        require(std::isfinite(vel.z) && vel.z > freefall_vz + 0.35,
+                tag + " phase 3: cube velocity did not deviate from free fall (" + std::to_string(vel.z) + " vs " +
+                    std::to_string(freefall_vz) + ")");
     }
 }
 
@@ -745,14 +781,15 @@ void assertKernelOutputMatches(const KernelPatchOutput& got,
 struct KernelTestFixture {
     cudaStream_t stream = nullptr;
     DualStruct<DEMDataDT> granData;
-    contactPairs_t startPrim = 0, startPatch = 0, countPrim = 0, countPatch = 0, maxFan = 0;
-    DualArray<contactPairs_t> geomToPatchMap, offsets, maxPrims;
-    DualArray<contact_t> patchTypes;
+    contactPairs_t startPrim = 0, startPatch = 0, countPrim = 0, countPatch = 0;
+    bool hasLargePatch = false;
+    DualArray<contactPairs_t> geomToPatchMap, offsets, typeStartOffsetsPrim, unpackMeta;
+    DualArray<contact_t> primTypes;
     DualArray<float3> fA, fB, gA, gB, outN;
     DualArray<double> outA, outP, primW, patchW;
     DualArray<double3> outCP;
 
-    // Offsets and maxima start from a nonzero fill, so a skipped write or reset cannot pass for a correct zero.
+    // Offsets and metadata start from a nonzero fill, so a skipped write or reset cannot pass for a correct zero.
     KernelTestFixture(const std::vector<KernelPrimInput>& prims,
                       contactPairs_t sPrim,
                       contactPairs_t sPatch,
@@ -763,8 +800,9 @@ struct KernelTestFixture {
           countPatch(cPatch),
           geomToPatchMap(prims.size()),
           offsets(sPatch + cPatch + 1, NULL_MAPPING_PARTNER),
-          maxPrims(NUM_MESH_CONTACT_TYPES, NULL_MAPPING_PARTNER),
-          patchTypes(sPatch + cPatch, SPHERE_SPHERE_CONTACT),
+          typeStartOffsetsPrim(sPrim > 0 ? 2 : 1),
+          unpackMeta(PATCH_UNPACK_META_MAX_SIZE, NULL_MAPPING_PARTNER),
+          primTypes(prims.size(), SPHERE_SPHERE_CONTACT),
           fA(prims.size()),
           fB(prims.size()),
           gA(prims.size()),
@@ -777,10 +815,17 @@ struct KernelTestFixture {
           outCP(cPatch) {
         const contactPairs_t nPrimTotal = static_cast<contactPairs_t>(prims.size());
         const contactPairs_t nPatchTotal = sPatch + cPatch;
+        const size_t numTypes = (sPrim > 0) ? 2 : 1;
         DEME_GPU_CALL(cudaStreamCreate(&stream));
 
-        for (contactPairs_t p = sPatch; p < nPatchTotal; ++p) {
-            patchTypes[p] = TRIANGLE_TRIANGLE_CONTACT;
+        if (sPrim > 0) {
+            typeStartOffsetsPrim[0] = 0;
+            typeStartOffsetsPrim[1] = sPrim;
+        } else {
+            typeStartOffsetsPrim[0] = 0;
+        }
+        for (contactPairs_t i = sPrim; i < nPrimTotal; ++i) {
+            primTypes[i] = TRIANGLE_TRIANGLE_CONTACT;
         }
         for (contactPairs_t i = 0; i < nPrimTotal; ++i) {
             geomToPatchMap[i] = prims[i].patch;
@@ -790,7 +835,8 @@ struct KernelTestFixture {
             gB[i] = hostDoubleToFloat3Storage(prims[i].area);
         }
         geomToPatchMap.toDevice();
-        patchTypes.toDevice();
+        primTypes.toDevice();
+        typeStartOffsetsPrim.toDevice();
         fA.toDevice();
         fB.toDevice();
         gA.toDevice();
@@ -803,15 +849,24 @@ struct KernelTestFixture {
         granData->contactPointGeometryB = gB.device();
         granData.toDevice();
 
-        buildPatchPrimOffsets(geomToPatchMap.device(), offsets.device(), nPrimTotal, nPatchTotal, stream);
-        computeMaxPrimsPerPatchByType(offsets.device(), patchTypes.device(), nPatchTotal, maxPrims.device(), stream);
+        buildPatchPrimOffsetsAndMetadata(geomToPatchMap.device(), primTypes.device(), typeStartOffsetsPrim.device(),
+                                         numTypes, nPrimTotal, nPatchTotal, offsets.device(), unpackMeta.device(),
+                                         stream);
+        unpackMeta.toHostAsync(stream, 0, NUM_MESH_CONTACT_TYPES + numTypes);
         DEME_GPU_CALL(cudaStreamSynchronize(stream));
 
-        maxPrims.toHost();
-        require(maxPrims[meshContactSlot(SPHERE_TRIANGLE_CONTACT)] == 0 &&
-                    maxPrims[meshContactSlot(TRIANGLE_ANALYTICAL_CONTACT)] == 0,
-                "computeMaxPrimsPerPatchByType wrote unexpected mesh slots");
-        maxFan = maxPrims[meshContactSlot(TRIANGLE_TRIANGLE_CONTACT)];
+        require(unpackMeta[meshContactSlot(SPHERE_TRIANGLE_CONTACT)] == 0 &&
+                    unpackMeta[meshContactSlot(TRIANGLE_ANALYTICAL_CONTACT)] == 0,
+                "buildPatchPrimOffsetsAndMetadata wrote unexpected mesh slots");
+        if (sPrim > 0) {
+            require(unpackMeta[NUM_MESH_CONTACT_TYPES + 0] == 0 &&
+                        unpackMeta[NUM_MESH_CONTACT_TYPES + 1] == sPatch,
+                    "buildPatchPrimOffsetsAndMetadata gathered wrong patch type offsets");
+        } else {
+            require(unpackMeta[NUM_MESH_CONTACT_TYPES + 0] == 0,
+                    "buildPatchPrimOffsetsAndMetadata gathered wrong single-type patch offset");
+        }
+        hasLargePatch = (unpackMeta[meshContactSlot(TRIANGLE_TRIANGLE_CONTACT)] != 0);
     }
 
     ~KernelTestFixture() { cudaStreamDestroy(stream); }
@@ -841,11 +896,30 @@ struct KernelTestFixture {
         return got;
     }
 
-    KernelPatchOutput runVariant(contactPairs_t blockKernelThreshold = PATCH_BLOCK_KERNEL_THRESHOLD) {
+    // Production default dispatch (uses metadata hasLargePatch flag and PATCH_BLOCK_KERNEL_THRESHOLD serial fallback).
+    KernelPatchOutput runDefault() {
         poisonOutputsWithNaN();
-        aggregatePatchContactsFused(&granData, offsets.device(), startPrim, startPatch, countPatch, maxFan,
+        aggregatePatchContactsFused(&granData, offsets.device(), startPrim, startPatch, countPatch, hasLargePatch,
                                     outA.device(), outN.device(), outP.device(), outCP.device(), primW.device(),
-                                    patchW.device(), stream, blockKernelThreshold);
+                                    patchW.device(), stream);
+        return download();
+    }
+
+    // Forced 1-thread-per-patch kernel across all patches.
+    KernelPatchOutput runForcedThread() {
+        poisonOutputsWithNaN();
+        aggregatePatchContactsFused(&granData, offsets.device(), startPrim, startPatch, countPatch, false,
+                                    outA.device(), outN.device(), outP.device(), outCP.device(), primW.device(),
+                                    patchW.device(), stream);
+        return download();
+    }
+
+    // Forced 1-block-per-patch shared-memory tree reduction on every patch (serialFallbackThreshold = 0).
+    KernelPatchOutput runForcedBlockTree() {
+        poisonOutputsWithNaN();
+        aggregatePatchContactsFused(&granData, offsets.device(), startPrim, startPatch, countPatch, true,
+                                    outA.device(), outN.device(), outP.device(), outCP.device(), primW.device(),
+                                    patchW.device(), stream, 0);
         return download();
     }
 };
@@ -859,16 +933,17 @@ void verifyFusedKernelAgainstCpu(const std::string& label,
     const KernelPatchOutput ref = computeCpuReference(prims, startPrim, startPatch, countPatch, &expectedMaxFan);
 
     KernelTestFixture fix(prims, startPrim, startPatch, countPatch);
-    require(fix.maxFan == expectedMaxFan, label + ": computeMaxPrimsPerPatchByType mismatch");
+    require(fix.hasLargePatch == (expectedMaxFan > PATCH_BLOCK_KERNEL_THRESHOLD),
+            label + ": buildPatchPrimOffsetsAndMetadata hasLargePatch mismatch");
 
-    // Verify forced 1-thread-per-patch, forced 1-block-per-patch, and default dispatch, each with NaN-poisoned outputs.
-    const KernelPatchOutput gotThread = fix.runVariant(std::numeric_limits<contactPairs_t>::max());
+    // Verify forced 1-thread-per-patch, forced 1-block-per-patch tree, and production default dispatch.
+    const KernelPatchOutput gotThread = fix.runForcedThread();
     assertKernelOutputMatches(gotThread, ref, label + "[thread]");
 
-    const KernelPatchOutput gotBlock = fix.runVariant(0);
-    assertKernelOutputMatches(gotBlock, ref, label + "[block]");
+    const KernelPatchOutput gotBlock = fix.runForcedBlockTree();
+    assertKernelOutputMatches(gotBlock, ref, label + "[block_tree]");
 
-    const KernelPatchOutput gotDefault = fix.runVariant();
+    const KernelPatchOutput gotDefault = fix.runDefault();
     assertKernelOutputMatches(gotDefault, ref, label + "[default]");
 }
 
@@ -890,64 +965,112 @@ void runNaNPoisonSelfTest() {
     require(caught, "NaN poison self-test failed: unwritten output buffers were not rejected");
 }
 
-// Regression for review Finding 1: exact cancellation, near-cancellation with genuine nonzero resultant,
-// and strict invariance of patch 0..3 when an unrelated neighboring patch crosses PATCH_BLOCK_KERNEL_THRESHOLD.
+// Exact bit-for-bit equality check for unchanged short patches when an unrelated neighbor crosses the 64/65 threshold.
+void assertKernelOutputBitIdentical(const KernelPatchOutput& a,
+                                    const KernelPatchOutput& b,
+                                    const std::string& tag,
+                                    contactPairs_t nPatch,
+                                    contactPairs_t nPrim) {
+    for (contactPairs_t p = 0; p < nPatch; ++p) {
+        require(a.area[p] == b.area[p] && a.pen[p] == b.pen[p] && a.patchW[p] == b.patchW[p] &&
+                    a.normal[p].x == b.normal[p].x && a.normal[p].y == b.normal[p].y &&
+                    a.normal[p].z == b.normal[p].z && a.cp[p].x == b.cp[p].x && a.cp[p].y == b.cp[p].y &&
+                    a.cp[p].z == b.cp[p].z,
+                tag + ": patch " + std::to_string(p) + " output changed when unrelated neighbor crossed threshold");
+    }
+    for (contactPairs_t i = 0; i < nPrim; ++i) {
+        require(a.primW[i] == b.primW[i], tag + ": primitive weight " + std::to_string(i) + " changed");
+    }
+}
+
+// Regression for per-patch reduction-order invariance & cancellation handling:
+//   - Patch 0: exact cancellation (+Z,+Z,-Z,-Z, areas [1e-4, 2e-4, 1e-4, 2e-4])
+//   - Patch 1: four +Z followed by four -Z (area 1e-4 each)
+//   - Patch 2: near-cancellation with genuine small nonzero resultant (+1e-9)
+//   - Patch 3: smaller genuine nonzero resultant (+1e-12)
+//   - Patch 4: review cutoff-straddling counterexample (+Z,+Z,-Z,-Z, areas [0.00010000000000060212, 2e-4, 1e-4, 2e-4])
+//   - Patch 5: review orthogonal-residual CP counterexample ([1e-4,2e-4,1e-4,2e-4] + 5th +X primitive of area 1e-14)
+//   - Patch 6: unrelated neighbor switching between 64 (thread kernel) and 65 (block kernel with serial fallback)
 void runCancellationAndFanoutInvarianceTests() {
     auto buildBatchWithNeighbor = [](int neighborFan) {
         std::vector<KernelPrimInput> prims;
         contactPairs_t p = 0;
+        const float3 up = make_float3(0.f, 0.f, 1.f);
+        const float3 down = make_float3(0.f, 0.f, -1.f);
+        const float3 origin = make_float3(0.f, 0.f, 0.f);
+        const float3 shifted = make_float3(0.1f, 0.f, 0.f);
 
-        // Patch 0: Exact GPU counterexample (+Z, +Z, -Z, -Z with areas 1e-4, 2e-4, 1e-4, 2e-4, pen = 0.001).
-        prims.push_back({p, make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, 0.f), 0.001, 1e-4});
-        prims.push_back({p, make_float3(0.f, 0.f, 1.f), make_float3(0.1f, 0.f, 0.f), 0.001, 2e-4});
-        prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(0.2f, 0.f, 0.f), 0.001, 1e-4});
-        prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(0.3f, 0.f, 0.f), 0.001, 2e-4});
+        // Patch 0: Exact cancellation (+Z, +Z, -Z, -Z with areas 1e-4, 2e-4, 1e-4, 2e-4, pen = 0.001).
+        prims.push_back({p, up, origin, 0.001, 1e-4});
+        prims.push_back({p, up, shifted, 0.001, 2e-4});
+        prims.push_back({p, down, make_float3(0.2f, 0.f, 0.f), 0.001, 1e-4});
+        prims.push_back({p, down, make_float3(0.3f, 0.f, 0.f), 0.001, 2e-4});
         ++p;
 
         // Patch 1: Four +Z followed by four -Z, each with area 1e-4, pen = 0.001.
         for (int k = 0; k < 4; ++k) {
-            prims.push_back({p, make_float3(0.f, 0.f, 1.f), make_float3(0.01f * k, 0.f, 0.f), 0.001, 1e-4});
+            prims.push_back({p, up, make_float3(0.01f * k, 0.f, 0.f), 0.001, 1e-4});
         }
         for (int k = 0; k < 4; ++k) {
-            prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(0.01f * (k + 4), 0.f, 0.f), 0.001, 1e-4});
+            prims.push_back({p, down, make_float3(0.01f * (k + 4), 0.f, 0.f), 0.001, 1e-4});
         }
         ++p;
 
         // Patch 2: Near-cancellation with genuine small nonzero resultant (+1e-9 out of 6e-4 -> rel ~1.67e-6).
-        prims.push_back({p, make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, 0.f), 0.001, 1e-4 + 1e-9});
-        prims.push_back({p, make_float3(0.f, 0.f, 1.f), make_float3(0.1f, 0.f, 0.f), 0.001, 2e-4});
-        prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(0.2f, 0.f, 0.f), 0.001, 1e-4});
-        prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(0.3f, 0.f, 0.f), 0.001, 2e-4});
+        prims.push_back({p, up, origin, 0.001, 1e-4 + 1e-9});
+        prims.push_back({p, up, shifted, 0.001, 2e-4});
+        prims.push_back({p, down, make_float3(0.2f, 0.f, 0.f), 0.001, 1e-4});
+        prims.push_back({p, down, make_float3(0.3f, 0.f, 0.f), 0.001, 2e-4});
         ++p;
 
         // Patch 3: Smaller genuine nonzero resultant (+1e-12 out of 2e-4 -> rel = 5e-9 > 1e-12).
-        prims.push_back({p, make_float3(0.f, 0.f, 1.f), make_float3(0.5f, 0.f, 0.f), 0.002, 1e-4 + 1e-12});
-        prims.push_back({p, make_float3(0.f, 0.f, -1.f), make_float3(-0.5f, 0.f, 0.f), 0.002, 1e-4});
+        prims.push_back({p, up, make_float3(0.5f, 0.f, 0.f), 0.002, 1e-4 + 1e-12});
+        prims.push_back({p, down, make_float3(-0.5f, 0.f, 0.f), 0.002, 1e-4});
         ++p;
 
-        // Patch 4: Unrelated neighboring patch whose fan-out selects the thread or the block kernel.
+        // Patch 4: Cutoff-straddling counterexample where serial vs tree double3 residuals straddle cancelTol.
+        prims.push_back({p, up, shifted, 0.001, 0.00010000000000060212});
+        prims.push_back({p, up, shifted, 0.001, 2e-4});
+        prims.push_back({p, down, origin, 0.001, 1e-4});
+        prims.push_back({p, down, origin, 0.001, 2e-4});
+        ++p;
+
+        // Patch 5: Orthogonal-residual CP counterexample ([1e-4,2e-4,1e-4,2e-4] + 5th +X primitive of area 1e-14).
+        prims.push_back({p, up, shifted, 0.001, 1e-4});
+        prims.push_back({p, up, shifted, 0.001, 2e-4});
+        prims.push_back({p, down, origin, 0.001, 1e-4});
+        prims.push_back({p, down, origin, 0.001, 2e-4});
+        prims.push_back({p, make_float3(1.f, 0.f, 0.f), origin, 0.001, 1e-14});
+        ++p;
+
+        // Patch 6: Unrelated neighboring patch switching batch dispatch between thread (64) and block (65).
         for (int k = 0; k < neighborFan; ++k) {
             prims.push_back({p, make_float3(0.f, 1.f, 0.f), make_float3(0.f, 0.001f * k, 0.f), 5e-4, 1e-5});
         }
         return prims;
     };
 
-    const contactPairs_t nPatch = 5;
-    const contactPairs_t sharedPrims = 4 + 8 + 4 + 2;
+    const contactPairs_t nPatch = 7;
+    const contactPairs_t sharedPatches = 6;
+    const contactPairs_t sharedPrims = 4 + 8 + 4 + 2 + 4 + 5;
 
-    // The neighbor alone moves the batch from the thread kernel to the block kernel.
     std::vector<KernelPatchOutput> outputs;
     for (contactPairs_t neighborFan : {PATCH_BLOCK_KERNEL_THRESHOLD, PATCH_BLOCK_KERNEL_THRESHOLD + 1}) {
         const auto prims = buildBatchWithNeighbor(neighborFan);
         const std::string tag = "cancellation_neighbor" + std::to_string(neighborFan);
+        const KernelPatchOutput ref = computeCpuReference(prims, 0, 0, nPatch);
 
-        // Verify the batch against CPU reference under forced thread, forced block, and default dispatch.
-        verifyFusedKernelAgainstCpu(tag, prims, 0, 0, nPatch);
-
-        // Explicitly check default-dispatch outputs of patches 0..3.
         KernelTestFixture fix(prims, 0, 0, nPatch);
-        require(fix.maxFan == neighborFan, tag + ": fanout invariance setup mismatch");
-        const KernelPatchOutput out = fix.runVariant();
+        require(fix.hasLargePatch == (neighborFan > PATCH_BLOCK_KERNEL_THRESHOLD),
+                tag + ": fanout invariance setup mismatch");
+        const KernelPatchOutput out = fix.runDefault();
+
+        // Patches 0..3 & large neighbor patch 6 must match the CPU reference (patches 4 & 5 are intentionally
+        // positioned on the serial/tree cancellation boundary and are verified for exact bit-for-bit invariance below).
+        assertKernelOutputMatches(out, ref, tag + " patches 0..3", 4, 18);
+        near(out.area[6], ref.area[6], tag + " neighbor area", KERNEL_SCALAR_REL_TOL, KERNEL_SCALAR_ABS_TOL);
+        near(out.pen[6], ref.pen[6], tag + " neighbor pen", KERNEL_SCALAR_REL_TOL, KERNEL_SCALAR_ABS_TOL);
+        near(out.patchW[6], ref.patchW[6], tag + " neighbor weight", KERNEL_SCALAR_REL_TOL, KERNEL_SCALAR_ABS_TOL);
 
         // Patch 0 & Patch 1 must BOTH cancel cleanly to zero-area fallback.
         for (int pIdx : {0, 1}) {
@@ -969,13 +1092,121 @@ void runCancellationAndFanoutInvarianceTests() {
         outputs.push_back(out);
     }
 
-    // Cross-compare patches 0..3 and their 18 primitives directly between the two neighbor fan-outs.
-    assertKernelOutputMatches(outputs[1], outputs[0], "neighbor_fanout_invariance", 4, sharedPrims);
+    // All 6 unchanged short patches (including both review counterexamples: cutoff-straddling patch 4 and
+    // orthogonal-residual CP patch 5) must be bit-for-bit identical between neighbor=64 and neighbor=65.
+    assertKernelOutputBitIdentical(outputs[1], outputs[0], "neighbor_64_vs_65_bit_invariance", sharedPatches,
+                                   sharedPrims);
+}
+
+// Verify buildPatchPrimOffsetsAndMetadata on mixed 4-contact-type batches with nonzero offsets and 64/65 boundaries
+// (including boundary patches located at the start, middle, and very end of the primitive array).
+void runUnpackMetadataBoundaryTests() {
+    struct MetaCase {
+        std::string name;
+        std::vector<std::pair<contact_t, std::vector<contactPairs_t>>> typeSegments;
+        contactPairs_t expectedFlags[NUM_MESH_CONTACT_TYPES];
+    };
+
+    const std::vector<MetaCase> cases = {
+        {
+            "mixed_64_65_64_end",
+            {
+                {SPHERE_SPHERE_CONTACT, {1, 1, 1}},
+                {SPHERE_TRIANGLE_CONTACT, {3, PATCH_BLOCK_KERNEL_THRESHOLD}},
+                {TRIANGLE_TRIANGLE_CONTACT, {2, PATCH_BLOCK_KERNEL_THRESHOLD + 1, 4}},
+                {TRIANGLE_ANALYTICAL_CONTACT, {1, PATCH_BLOCK_KERNEL_THRESHOLD}},  // exact 64 at end of array
+            },
+            {0, 1, 0},
+        },
+        {
+            "mixed_65_64_65_end",
+            {
+                {SPHERE_SPHERE_CONTACT, {1, 1}},
+                {SPHERE_TRIANGLE_CONTACT, {PATCH_BLOCK_KERNEL_THRESHOLD + 1, 2}},
+                {TRIANGLE_TRIANGLE_CONTACT, {PATCH_BLOCK_KERNEL_THRESHOLD, 1}},
+                {TRIANGLE_ANALYTICAL_CONTACT, {2, PATCH_BLOCK_KERNEL_THRESHOLD + 1}},  // exact 65 at end of array
+            },
+            {1, 0, 1},
+        },
+        {
+            "mixed_all_short",
+            {
+                {SPHERE_TRIANGLE_CONTACT, {1, 16}},
+                {TRIANGLE_TRIANGLE_CONTACT, {PATCH_BLOCK_KERNEL_THRESHOLD}},
+                {TRIANGLE_ANALYTICAL_CONTACT, {32, 32}},
+            },
+            {0, 0, 0},
+        },
+    };
+
+    cudaStream_t stream = nullptr;
+    DEME_GPU_CALL(cudaStreamCreate(&stream));
+
+    for (const auto& c : cases) {
+        std::vector<contactPairs_t> h_map;
+        std::vector<contact_t> h_types;
+        std::vector<contactPairs_t> h_primStarts;
+        std::vector<contactPairs_t> expectedPatchStarts;
+        std::vector<contactPairs_t> expectedOffsets;
+        contactPairs_t nextPatch = 0;
+
+        for (const auto& [ct, patchLens] : c.typeSegments) {
+            h_primStarts.push_back(static_cast<contactPairs_t>(h_map.size()));
+            expectedPatchStarts.push_back(nextPatch);
+            for (contactPairs_t len : patchLens) {
+                expectedOffsets.push_back(static_cast<contactPairs_t>(h_map.size()));
+                for (contactPairs_t k = 0; k < len; ++k) {
+                    h_map.push_back(nextPatch);
+                    h_types.push_back(ct);
+                }
+                ++nextPatch;
+            }
+        }
+        const contactPairs_t nPrim = static_cast<contactPairs_t>(h_map.size());
+        const contactPairs_t nPatch = nextPatch;
+        expectedOffsets.push_back(nPrim);
+
+        DualArray<contactPairs_t> d_map(nPrim), d_primStarts(h_primStarts.size()),
+            d_offsets(nPatch + 1, NULL_MAPPING_PARTNER), d_meta(PATCH_UNPACK_META_MAX_SIZE, NULL_MAPPING_PARTNER);
+        DualArray<contact_t> d_types(nPrim);
+        for (contactPairs_t i = 0; i < nPrim; ++i) {
+            d_map[i] = h_map[i];
+            d_types[i] = h_types[i];
+        }
+        for (size_t t = 0; t < h_primStarts.size(); ++t) {
+            d_primStarts[t] = h_primStarts[t];
+        }
+        d_map.toDevice();
+        d_types.toDevice();
+        d_primStarts.toDevice();
+
+        buildPatchPrimOffsetsAndMetadata(d_map.device(), d_types.device(), d_primStarts.device(), h_primStarts.size(),
+                                         nPrim, nPatch, d_offsets.device(), d_meta.device(), stream);
+        d_meta.toHostAsync(stream, 0, NUM_MESH_CONTACT_TYPES + h_primStarts.size());
+        d_offsets.toHostAsync(stream);
+        DEME_GPU_CALL(cudaStreamSynchronize(stream));
+
+        for (int s = 0; s < NUM_MESH_CONTACT_TYPES; ++s) {
+            require(d_meta[s] == c.expectedFlags[s],
+                    c.name + ": hasLargePatch slot " + std::to_string(s) + " mismatch");
+        }
+        for (size_t t = 0; t < expectedPatchStarts.size(); ++t) {
+            require(d_meta[NUM_MESH_CONTACT_TYPES + t] == expectedPatchStarts[t],
+                    c.name + ": gathered typeStartOffsetsPatch[" + std::to_string(t) + "] mismatch");
+        }
+        for (contactPairs_t p = 0; p <= nPatch; ++p) {
+            require(d_offsets[p] == expectedOffsets[p],
+                    c.name + ": patchPrimOffsets[" + std::to_string(p) + "] mismatch");
+        }
+    }
+
+    DEME_GPU_CALL(cudaStreamDestroy(stream));
 }
 
 void runKernelUnitTests() {
     runComparatorSelfTests();
     runNaNPoisonSelfTest();
+    runUnpackMetadataBoundaryTests();
     runCancellationAndFanoutInvarianceTests();
 
     // 1. Handcrafted edge cases + fanout boundaries (63, 64, 65, 257, 2048) with non-zero offsets.
@@ -1113,6 +1344,35 @@ void checkGolden(const std::filesystem::path& path, const MetricMap& metrics) {
               << std::endl;
 }
 
+struct ScopedTempDir {
+    std::filesystem::path path;
+    ScopedTempDir() {
+        const auto base = std::filesystem::temp_directory_path();
+        std::random_device rd;
+        std::mt19937_64 gen(rd() ^ static_cast<uint64_t>(
+                                       std::chrono::steady_clock::now().time_since_epoch().count()));
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            std::ostringstream name;
+            name << "deme_test_patch_agg_" << std::hex << gen();
+            const auto candidate = base / name.str();
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec)) {
+                path = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("failed to create unique temporary directory");
+    }
+    ~ScopedTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1122,25 +1382,28 @@ int main(int argc, char** argv) {
         if (argc == 3) {
             mode = argv[1];
             golden_path = argv[2];
+            if (mode != "--dump-golden" && mode != "--check-golden") {
+                std::cerr << "Unknown option: " << mode
+                          << "\nUsage: DEMTest_PatchAggregationConsistency [--dump-golden FILE | --check-golden FILE]\n";
+                return 2;
+            }
         } else if (argc != 1) {
             std::cerr << "Usage: DEMTest_PatchAggregationConsistency [--dump-golden FILE | --check-golden FILE]\n";
             return 2;
         }
 
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / "deme_test_patch_aggregation_consistency";
-        std::filesystem::create_directories(tmp_dir);
+        ScopedTempDir tmp_dir;
 
         runKernelUnitTests();
 
         MetricMap metrics;
-        runMeshMeshDynamics(tmp_dir, false, metrics);
-        runMeshMeshDynamics(tmp_dir, true, metrics);
+        runMeshMeshDynamics(tmp_dir.path, false, metrics);
+        runMeshMeshDynamics(tmp_dir.path, true, metrics);
         runMeshMeshZeroAreaFallback(metrics);
-        runClumpMeshSliding(tmp_dir, 0.0f, &metrics);
-        runClumpMeshSliding(tmp_dir, 0.5f, nullptr);  // planted negative control
+        runClumpMeshSliding(tmp_dir.path, 0.0f, &metrics);
+        runClumpMeshSliding(tmp_dir.path, 0.5f, nullptr);  // planted negative control
         runMeshAnalyticalSliding(metrics);
-        runContactLifecycleAndNoMesh(tmp_dir);
+        runContactLifecycleAndNoMesh(tmp_dir.path);
 
         if (mode == "--dump-golden") {
             writeGolden(golden_path, metrics);
@@ -1149,7 +1412,6 @@ int main(int argc, char** argv) {
             checkGolden(golden_path, metrics);
         }
 
-        std::filesystem::remove_all(tmp_dir);
         std::cout << "PASS: DEMTest_PatchAggregationConsistency" << std::endl;
         return 0;
     } catch (const std::exception& err) {

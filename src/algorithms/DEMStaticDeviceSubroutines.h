@@ -183,29 +183,38 @@ inline __host__ __device__ constexpr int meshContactSlot(contact_t type) {
     }
 }
 
-// Largest primitives-per-patch fan-out that aggregatePatchContactsFused still handles with one thread per patch.
+// Largest primitives-per-patch fan-out that aggregatePatchContactsFused handles serially (1 thread per patch,
+// or lane 0 inside a mixed-batch block launch).
 constexpr contactPairs_t PATCH_BLOCK_KERNEL_THRESHOLD = 64;
 
-// Build CSR primitive-index offsets patchPrimOffsets[0 .. nPatch] from non-decreasing geomToPatchMap[0 .. nPrim).
-// Every patch in [0, nPatch) must own at least one primitive, as only patches present in the map get an offset. kT
-// ensures this by numbering patches densely from the primitives' own groups.
-void buildPatchPrimOffsets(const contactPairs_t* geomToPatchMap,
-                           contactPairs_t* patchPrimOffsets,
-                           contactPairs_t nPrim,
-                           contactPairs_t nPatch,
-                           cudaStream_t& this_stream);
+// Number of elements packed into the single stream-ordered unpack metadata buffer:
+//   [0 .. NUM_MESH_CONTACT_TYPES - 1]                         : per-mesh-type hasLargePatch flag (0 or 1)
+//   [NUM_MESH_CONTACT_TYPES .. NUM_MESH_CONTACT_TYPES + n - 1]: gathered patch type start offsets
+constexpr size_t PATCH_UNPACK_META_MAX_SIZE = NUM_MESH_CONTACT_TYPES + NUM_SUPPORTED_CONTACT_TYPES + 1;
 
-// Compute maximum primitives per patch for each mesh contact type into a device array of NUM_MESH_CONTACT_TYPES
-// elements, indexed by meshContactSlot().
-void computeMaxPrimsPerPatchByType(const contactPairs_t* patchPrimOffsets,
-                                   const contact_t* contactTypePatch,
-                                   contactPairs_t nPatch,
-                                   contactPairs_t* maxPrimsByMeshType,
-                                   cudaStream_t& this_stream);
+// Build CSR primitive-index offsets patchPrimOffsets[0 .. nPatch] from non-decreasing geomToPatchMap[0 .. nPrim),
+// set per-mesh-type (> blockKernelThreshold) flags in unpackMetaOut[0 .. NUM_MESH_CONTACT_TYPES - 1], and gather
+// patch-space type start offsets unpackMetaOut[NUM_MESH_CONTACT_TYPES + t] = geomToPatchMap[typeStartOffsetsPrimitive[t]]
+// for t in [0, numExistingTypes).
+// Every patch in [0, nPatch) must own at least one primitive, and both kT grouping routes number patches densely in
+// non-decreasing contact-type order.
+void buildPatchPrimOffsetsAndMetadata(const contactPairs_t* geomToPatchMap,
+                                      const contact_t* contactTypePrimitive,
+                                      const contactPairs_t* typeStartOffsetsPrimitive,
+                                      size_t numExistingTypes,
+                                      contactPairs_t nPrim,
+                                      contactPairs_t nPatch,
+                                      contactPairs_t* patchPrimOffsets,
+                                      contactPairs_t* unpackMetaOut,
+                                      cudaStream_t& this_stream,
+                                      contactPairs_t blockKernelThreshold = PATCH_BLOCK_KERNEL_THRESHOLD);
 
 // Fused per-patch contact aggregation replacing the multi-pass prepare + CUB ReduceByKey + finalize pipeline.
-// Launches 1-thread-per-patch when maxPrimsPerPatch <= blockKernelThreshold and 1-block-per-patch
-// (shared-memory tree reduction) when maxPrimsPerPatch > blockKernelThreshold.
+// Launches 1-thread-per-patch when hasLargePatch is false, and 1-block-per-patch when hasLargePatch is true.
+// Inside the block kernel, any individual patch with (end - beg) <= serialFallbackThreshold reuses the exact
+// serial helper on thread 0 and returns before either shared-memory tree reduction, so reduction order depends
+// solely on each patch's own size (invariant to neighboring patches' fan-out). Pass serialFallbackThreshold = 0
+// in tests to force the shared-memory tree reduction on short patches.
 // When primitiveWeightsOut and patchWeightsOut are non-null (triangle PV tracking), also emits the
 // per-primitive weights (indexed from startOffsetPrimitive) and per-patch total weights.
 void aggregatePatchContactsFused(DEMDataDT* granData,
@@ -213,7 +222,7 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
                                  contactPairs_t startOffsetPrimitive,
                                  contactPairs_t startOffsetPatch,
                                  contactPairs_t countPatch,
-                                 contactPairs_t maxPrimsPerPatch,
+                                 bool hasLargePatch,
                                  double* finalAreas,
                                  float3* finalNormals,
                                  double* finalPenetrations,
@@ -221,7 +230,7 @@ void aggregatePatchContactsFused(DEMDataDT* granData,
                                  double* primitiveWeightsOut,
                                  double* patchWeightsOut,
                                  cudaStream_t& this_stream,
-                                 contactPairs_t blockKernelThreshold = PATCH_BLOCK_KERNEL_THRESHOLD);
+                                 contactPairs_t serialFallbackThreshold = PATCH_BLOCK_KERNEL_THRESHOLD);
 
 // Compute per-patch normal-force magnitude and tangential slip speed used by per-triangle diagnostics.
 void computePatchPVScalars(DEMSimParams* simParams,
