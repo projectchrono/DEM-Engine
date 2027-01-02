@@ -33,6 +33,7 @@ SET(MODULAR_TESTS
 		DEMTest_JitSourceLoading
 		DEMTest_DeviceDataRetrieval
 		DEMTest_DeviceSelection
+		DEMTest_ForceReductionConsistency
 		DEMTest_MeshDeformation
 		DEMTest_MeshShellContact
 		DEMTest_MeshBox1Particle
