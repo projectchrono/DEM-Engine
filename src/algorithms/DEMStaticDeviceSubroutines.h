@@ -51,16 +51,6 @@ void cubMaxReduceByKey(T1* d_keys_in,
                        cudaStream_t& this_stream,
                        DEMSolverScratchData& scratchPad);
 
-template <typename T1, typename T2>
-void cubMaxNegativeReduceByKey(T1* d_keys_in,
-                               T1* d_unique_out,
-                               T2* d_vals_in,
-                               T2* d_aggregates_out,
-                               size_t* d_num_out,
-                               size_t n,
-                               cudaStream_t& this_stream,
-                               DEMSolverScratchData& scratchPad);
-
 template <typename T1>
 void cubMinReduce(T1* d_in, T1* d_out, size_t n, cudaStream_t& this_stream, DEMSolverScratchData& scratchPad);
 template <typename T1, typename T2>
@@ -176,77 +166,71 @@ void getContactForcesConcerningOwners(float3* d_points,
 // Patch-based voting wrappers for mesh contact correction
 ////////////////////////////////////////////////////////////////////////////////
 
-// Prepares weighted normals (normal * area) for voting.
-// Keys are sourced directly from granData->geomToPatchMap + startOffsetPrimitive by the caller,
-// avoiding a temporary key buffer and a separate kernel write for keys/areas.
-void prepareWeightedNormalsForVoting(DEMDataDT* granData,
-                                     float3* weightedNormals,
-                                     contactPairs_t startOffset,
-                                     contactPairs_t count,
-                                     cudaStream_t& this_stream);
+// Number of contact types with a mesh on at least one side. Only these are aggregated patch by patch.
+constexpr unsigned int NUM_MESH_CONTACT_TYPES = 3;
 
-// Normalizes voted normals by total area and scatters to output
-// If total area is 0, output is (0,0,0) indicating no contact
-void normalizeAndScatterVotedNormals(float3* votedWeightedNormals,
-                                     float3* output,
-                                     contactPairs_t count,
-                                     cudaStream_t& this_stream);
+// Index of a mesh contact type in arrays with one element per mesh contact type, or -1 for any other contact type.
+inline __host__ __device__ constexpr int meshContactSlot(contact_t type) {
+    switch (type) {
+        case SPHERE_TRIANGLE_CONTACT:
+            return 0;
+        case TRIANGLE_TRIANGLE_CONTACT:
+            return 1;
+        case TRIANGLE_ANALYTICAL_CONTACT:
+            return 2;
+        default:
+            return -1;
+    }
+}
 
-// Computes four per-primitive weighted quantities in a single fused kernel pass:
-//   projectedAreas[i] = area_i * dot(normal_i, votedNormal)   (clamped to >= 0)
-//   projectedPens[i]  = pen_i  * dot(normal_i, votedNormal)   (clamped to >= 0)
-//   weights[i]        = projectedArea_i * projectedPen_i       (= projArea * projPen)
-//   weightedCPs[i]    = contactPoint_i * weights[i]
-// projectedAreas/weights/weightedCPs are sum-reduced per patch; projectedPens are max-reduced per patch.
-void computePerPrimitiveWeightedQuantities(DEMDataDT* granData,
-                                           const float3* votedNormals,
-                                           const contactPairs_t* keys,
-                                           double* projectedAreas,
-                                           double* projectedPens,
-                                           double* weights,
-                                           double3* weightedCPs,
-                                           contactPairs_t startOffsetPrimitive,
-                                           contactPairs_t startOffsetPatch,
-                                           contactPairs_t count,
-                                           cudaStream_t& this_stream);
+// Largest primitives-per-patch fan-out that aggregatePatchContactsFused handles serially (1 thread per patch,
+// or lane 0 inside a mixed-batch block launch).
+constexpr contactPairs_t PATCH_BLOCK_KERNEL_THRESHOLD = 64;
 
-// Extracts primitive penetrations from contactPointGeometryA for max-reduce operation
-void extractPrimitivePenetrations(DEMDataDT* granData,
-                                  double* penetrations,
-                                  contactPairs_t startOffset,
-                                  contactPairs_t count,
-                                  cudaStream_t& this_stream);
+// Number of elements packed into the single stream-ordered unpack metadata buffer:
+//   [0 .. NUM_MESH_CONTACT_TYPES - 1]                         : per-mesh-type hasLargePatch flag (0 or 1)
+//   [NUM_MESH_CONTACT_TYPES .. NUM_MESH_CONTACT_TYPES + n - 1]: gathered patch type start offsets
+constexpr size_t PATCH_UNPACK_META_MAX_SIZE = NUM_MESH_CONTACT_TYPES + NUM_SUPPORTED_CONTACT_TYPES + 1;
 
-// Finds the primitive with max penetration for zero-area patches and extracts its normal, penetration, and contact
-// point
-void findMaxPenetrationPrimitiveForZeroAreaPatches(DEMDataDT* granData,
-                                                   double* maxPenetrations,
-                                                   float3* zeroAreaNormals,
-                                                   double* zeroAreaPenetrations,
-                                                   double3* zeroAreaContactPoints,
-                                                   contactPairs_t* keys,
-                                                   contactPairs_t startOffsetPrimitive,
-                                                   contactPairs_t startOffsetPatch,
-                                                   contactPairs_t countPrimitive,
-                                                   cudaStream_t& this_stream);
+// Build CSR primitive-index offsets patchPrimOffsets[0 .. nPatch] from non-decreasing geomToPatchMap[0 .. nPrim),
+// set per-mesh-type (> blockKernelThreshold) flags in unpackMetaOut[0 .. NUM_MESH_CONTACT_TYPES - 1], and gather
+// patch-space type start offsets unpackMetaOut[NUM_MESH_CONTACT_TYPES + t] = geomToPatchMap[typeStartOffsetsPrimitive[t]]
+// for t in [0, numExistingTypes).
+// Every patch in [0, nPatch) must own at least one primitive, and both kT grouping routes number patches densely in
+// non-decreasing contact-type order.
+void buildPatchPrimOffsetsAndMetadata(const contactPairs_t* geomToPatchMap,
+                                      const contact_t* contactTypePrimitive,
+                                      const contactPairs_t* typeStartOffsetsPrimitive,
+                                      size_t numExistingTypes,
+                                      contactPairs_t nPrim,
+                                      contactPairs_t nPatch,
+                                      contactPairs_t* patchPrimOffsets,
+                                      contactPairs_t* unpackMetaOut,
+                                      cudaStream_t& this_stream,
+                                      contactPairs_t blockKernelThreshold = PATCH_BLOCK_KERNEL_THRESHOLD);
 
-// Finalizes patch results: finalPen = max projected penetration (from cubMaxReduceByKey);
-// finalCP = weight-averaged contact point (weight = projArea * projPen).
-// Zero-area patches fall back to the max-penetration primitive's values.
-void finalizePatchResults(double* totalProjectedAreas,
-                          double* maxProjPens,
-                          double* totalWeights,
-                          float3* votedNormals,
-                          double3* totalWeightedCPs,
-                          float3* zeroAreaNormals,
-                          double* zeroAreaPenetrations,
-                          double3* zeroAreaContactPoints,
-                          double* finalAreas,
-                          float3* finalNormals,
-                          double* finalPenetrations,
-                          double3* finalContactPoints,
-                          contactPairs_t count,
-                          cudaStream_t& this_stream);
+// Fused per-patch contact aggregation replacing the multi-pass prepare + CUB ReduceByKey + finalize pipeline.
+// Launches 1-thread-per-patch when hasLargePatch is false, and 1-block-per-patch when hasLargePatch is true.
+// Inside the block kernel, any individual patch with (end - beg) <= serialFallbackThreshold reuses the exact
+// serial helper on thread 0 and returns before either shared-memory tree reduction, so reduction order depends
+// solely on each patch's own size (invariant to neighboring patches' fan-out). Pass serialFallbackThreshold = 0
+// in tests to force the shared-memory tree reduction on short patches.
+// When primitiveWeightsOut and patchWeightsOut are non-null (triangle PV tracking), also emits the
+// per-primitive weights (indexed from startOffsetPrimitive) and per-patch total weights.
+void aggregatePatchContactsFused(DEMDataDT* granData,
+                                 const contactPairs_t* patchPrimOffsets,
+                                 contactPairs_t startOffsetPrimitive,
+                                 contactPairs_t startOffsetPatch,
+                                 contactPairs_t countPatch,
+                                 bool hasLargePatch,
+                                 double* finalAreas,
+                                 float3* finalNormals,
+                                 double* finalPenetrations,
+                                 double3* finalContactPoints,
+                                 double* primitiveWeightsOut,
+                                 double* patchWeightsOut,
+                                 cudaStream_t& this_stream,
+                                 contactPairs_t serialFallbackThreshold = PATCH_BLOCK_KERNEL_THRESHOLD);
 
 // Compute per-patch normal-force magnitude and tangential slip speed used by per-triangle diagnostics.
 void computePatchPVScalars(DEMSimParams* simParams,
