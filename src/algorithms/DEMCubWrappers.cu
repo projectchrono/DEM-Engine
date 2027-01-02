@@ -133,13 +133,14 @@ inline void cubDEMSortKeys(T1* d_keys_in,
                            T1* d_keys_out,
                            size_t n,
                            cudaStream_t& this_stream,
-                           DEMSolverScratchData& scratchPad) {
+                           DEMSolverScratchData& scratchPad,
+                           int begin_bit = 0,
+                           int end_bit = sizeof(T1) * DEME_BITS_PER_BYTE) {
     size_t cub_scratch_bytes = 0;
-    cub::DeviceRadixSort::SortKeys(NULL, cub_scratch_bytes, d_keys_in, d_keys_out, n, 0,
-                                   sizeof(T1) * DEME_BITS_PER_BYTE, this_stream);
+    cub::DeviceRadixSort::SortKeys(NULL, cub_scratch_bytes, d_keys_in, d_keys_out, n, begin_bit, end_bit, this_stream);
     void* d_scratch_space = (void*)scratchPad.allocateScratchSpace(cub_scratch_bytes);
-    cub::DeviceRadixSort::SortKeys(d_scratch_space, cub_scratch_bytes, d_keys_in, d_keys_out, n, 0,
-                                   sizeof(T1) * DEME_BITS_PER_BYTE, this_stream);
+    cub::DeviceRadixSort::SortKeys(d_scratch_space, cub_scratch_bytes, d_keys_in, d_keys_out, n, begin_bit, end_bit,
+                                   this_stream);
     DEME_GPU_DEBUG_SYNC(this_stream);
 }
 
@@ -150,13 +151,15 @@ inline void cubDEMSortByKeys(T1* d_keys_in,
                              T2* d_vals_out,
                              size_t n,
                              cudaStream_t& this_stream,
-                             DEMSolverScratchData& scratchPad) {
+                             DEMSolverScratchData& scratchPad,
+                             int begin_bit = 0,
+                             int end_bit = sizeof(T1) * DEME_BITS_PER_BYTE) {
     size_t cub_scratch_bytes = 0;
-    cub::DeviceRadixSort::SortPairs(NULL, cub_scratch_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, n, 0,
-                                    sizeof(T1) * DEME_BITS_PER_BYTE, this_stream);
+    cub::DeviceRadixSort::SortPairs(NULL, cub_scratch_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, n, begin_bit,
+                                    end_bit, this_stream);
     void* d_scratch_space = (void*)scratchPad.allocateScratchSpace(cub_scratch_bytes);
     cub::DeviceRadixSort::SortPairs(d_scratch_space, cub_scratch_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, n,
-                                    0, sizeof(T1) * DEME_BITS_PER_BYTE, this_stream);
+                                    begin_bit, end_bit, this_stream);
     DEME_GPU_DEBUG_SYNC(this_stream);
 }
 
