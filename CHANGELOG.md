@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.2.2
 
 - `DoDynamics(T)` no longer makes one step too many when `T` is a whole number of
   timesteps and the timestep becomes smaller when stored as a float (1e-6, 5e-6,

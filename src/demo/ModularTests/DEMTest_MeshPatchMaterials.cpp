@@ -90,8 +90,7 @@ int main() {
         return 1;
     };
 
-    const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / "deme_test_mesh_patch_materials";
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "deme_test_mesh_patch_materials";
     std::filesystem::create_directories(tmp_dir);
     const std::filesystem::path box_path = tmp_dir / "box.obj";
     writeBoxObj(box_path);
@@ -141,8 +140,8 @@ int main() {
     // Flat 5-sphere clump (cannot roll) sliding on the top face (z=0) of the uniform plate.
     const std::vector<float> radii(5, 0.001f);
     const std::vector<float3> offsets = {
-        make_float3(0.f, 0.f, 0.f),      make_float3(0.005f, 0.f, 0.f),  make_float3(-0.005f, 0.f, 0.f),
-        make_float3(0.f, 0.005f, 0.f),   make_float3(0.f, -0.005f, 0.f),
+        make_float3(0.f, 0.f, 0.f),    make_float3(0.005f, 0.f, 0.f),  make_float3(-0.005f, 0.f, 0.f),
+        make_float3(0.f, 0.005f, 0.f), make_float3(0.f, -0.005f, 0.f),
     };
     auto clump = solver.LoadClumpType(1.5e-4f, make_float3(2e-9f, 2e-9f, 4e-9f), radii, offsets, mat_grain);
     auto batch = solver.AddClumps(clump, make_float3(-0.04f, -0.05f, 0.00101f));
