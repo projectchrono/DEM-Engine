@@ -3670,7 +3670,8 @@ void DEMDynamicThread::workerThread() {
             }
         }
 
-        for (double cycle = 0.0; cycle < cycleDuration; cycle += (double)(simParams->dyn.h)) {
+        const size_t nStepsThisCall = NumStepsToCover(cycleDuration, simParams->dyn.h);
+        for (size_t iStep = 0; iStep < nStepsThisCall; iStep++) {
             if (!solverFlags.isAsync) {
                 // SetCDUpdateFreq(0) plus disabled adaptation must use same-state contacts on every step.
                 ensureSynchronousContacts();
